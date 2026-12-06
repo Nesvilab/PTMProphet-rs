@@ -703,14 +703,15 @@ impl<'a> Mpx<'a> {
     }
 }
 
-/// Highest fragment charge matched: the precursor charge plus `max_frag_z` (0 or below; a positive
-/// `--max-frag-z` is rejected at startup), at least 1 and at most the precursor charge (1 for a
-/// precursor charge of 0). PTMProphetMpx.h `initMaxCharge` computes it in unsigned arithmetic and
-/// differs in two cases: a `max_frag_z` below −charge wraps around and leaves the precursor charge
+/// Highest fragment charge matched, at least 1 and at most the precursor charge (1 for a precursor
+/// charge of 0): `max_frag_z` itself when above 0, else the precursor charge plus `max_frag_z`.
+/// PTMProphetMpx.h `initMaxCharge` computes that sum in unsigned arithmetic and differs in two
+/// cases: a `max_frag_z` below −charge wraps around and leaves the precursor charge
 /// (PTMProphet-rs: 1), and a precursor charge of 0 gives 0, so no fragment ion is matched
 /// (PTMProphet-rs: 1).
 fn max_fragment_charge(charge: i32, max_frag_z: i32) -> u32 {
-    let mut m = charge.saturating_add(max_frag_z).max(1);
+    let z = if max_frag_z > 0 { max_frag_z } else { charge.saturating_add(max_frag_z) };
+    let mut m = z.max(1);
     if m > charge {
         m = charge.max(1);
     }
@@ -929,6 +930,18 @@ mod tests {
         assert_eq!(max_fragment_charge(1, 0), 1);
         assert_eq!(max_fragment_charge(0, 0), 1); // PTMProphet: 0
         assert_eq!(max_fragment_charge(0, -1), 1); // PTMProphet: 0
+    }
+
+    /// `--max-frag-z` above 0: Z itself, at most the precursor charge.
+    #[test]
+    fn max_fragment_charge_caps_at_a_positive_z() {
+        assert_eq!(max_fragment_charge(3, 1), 1);
+        assert_eq!(max_fragment_charge(6, 1), 1);
+        assert_eq!(max_fragment_charge(3, 2), 2);
+        assert_eq!(max_fragment_charge(3, 3), 3);
+        assert_eq!(max_fragment_charge(2, 5), 2);
+        assert_eq!(max_fragment_charge(3, i32::MAX), 3);
+        assert_eq!(max_fragment_charge(0, 2), 1);
     }
 
     #[test]

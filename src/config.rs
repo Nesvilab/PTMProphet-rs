@@ -66,8 +66,9 @@ pub struct Cli {
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub min_o: i32,
 
-    /// Maximum fragment charge: the precursor charge plus Z, at least 1. Only 0 (default) or below
-    /// is implemented; give a negative value as `--max-frag-z=-1`.
+    /// Maximum fragment charge, at least 1 and at most the precursor charge: Z when above 0 (1 for
+    /// 1+ fragments only), else the precursor charge plus Z (0, the default, is the precursor
+    /// charge). Give a negative value as `--max-frag-z=-1`.
     #[arg(long, value_name = "Z", default_value_t = 0)]
     pub max_frag_z: i32,
 
@@ -157,10 +158,9 @@ impl Config {
     /// Resolve a parsed [`Cli`] into the immutable run [`Config`].
     ///
     /// Steps: reject the options PTMProphet-rs does not implement (`--em` other than 1, a run
-    /// without `--static`, `--min-o` or `--mod-prec` other than 0, a negative `--frag-ppm-tol`, a
-    /// positive `--max-frag-z`); resolve the fragment tolerance (15 ppm unless given); split the
-    /// ion-series strings; parse `--mods`; reconstruct the `options="…"` string; parse the
-    /// `--filelist` into the input set.
+    /// without `--static`, `--min-o` or `--mod-prec` other than 0, a negative `--frag-ppm-tol`);
+    /// resolve the fragment tolerance (15 ppm unless given); split the ion-series strings; parse
+    /// `--mods`; reconstruct the `options="…"` string; parse the `--filelist` into the input set.
     pub fn from_cli(cli: Cli) -> Result<Config> {
         if cli.em != 1 {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
@@ -189,14 +189,6 @@ impl Config {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
                 "--mod-prec {} (only --mod-prec 0 is implemented)",
                 cli.mod_prec
-            )));
-        }
-        // A positive MAXFRAGZ makes PTMProphet cap the fragment charge at Z; PTMProphet-rs has no
-        // such cap.
-        if cli.max_frag_z > 0 {
-            return Err(PtmProphetRsError::UnsupportedOption(format!(
-                "--max-frag-z {} (a positive --max-frag-z is not implemented in PTMProphet-rs)",
-                cli.max_frag_z
             )));
         }
         // PTMProphet replaces a negative FRAGPPMTOL with 15 or 200 ppm, by where STATIC stands.
@@ -635,30 +627,30 @@ mod tests {
         }
         let err = from_cli_error(&["--mods", "M:15.9949", "--static", "--frag-ppm-tol=-5"]);
         assert!(err.contains("--frag-ppm-tol -5"), "{err}");
-        for z in ["1", "2"] {
-            let err = from_cli_error(&["--mods", "M:15.9949", "--static", "--max-frag-z", z]);
-            assert!(
-                err.contains(&format!(
-                    "--max-frag-z {z} (a positive --max-frag-z is not implemented in PTMProphet-rs)"
-                )),
-                "{err}"
-            );
-        }
     }
 
-    /// `--max-frag-z` 0 or below passes the startup checks (the file-list is read next, so a
-    /// missing one is the first error) and is echoed as PTMProphet's `MAXFRAGZ` when not 0.
+    /// Any `--max-frag-z` passes the startup checks (the file-list is read next, so a missing one
+    /// is the first error) and is echoed as PTMProphet's `MAXFRAGZ` when not 0.
     #[test]
-    fn zero_or_negative_max_frag_z_is_accepted() {
-        for z in ["--max-frag-z=0", "--max-frag-z=-1"] {
-            let err = from_cli_error(&["--mods", "M:15.9949", "--static", z]);
-            assert!(err.contains("list.txt"), "{z}: {err}");
+    fn max_frag_z_is_accepted() {
+        for z in [
+            &["--max-frag-z=0"][..],
+            &["--max-frag-z=-1"],
+            &["--max-frag-z", "1"],
+            &["--max-frag-z=2"],
+        ] {
+            let mut args = vec!["--mods", "M:15.9949", "--static"];
+            args.extend_from_slice(z);
+            let err = from_cli_error(&args);
+            assert!(err.contains("list.txt"), "{z:?}: {err}");
         }
-        let c = cli(&["--static", "--mods", "M:15.9949", "--max-frag-z=-1"]).unwrap();
-        assert_eq!(
-            build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]),
-            "KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=b M:15.9949 MINPROB=0.5 MAXFRAGZ=-1 MAXTHREADS=1 "
-        );
+        for (z, echo) in [("--max-frag-z=-1", "MAXFRAGZ=-1 "), ("--max-frag-z=1", "MAXFRAGZ=1 ")] {
+            let c = cli(&["--static", "--mods", "M:15.9949", z]).unwrap();
+            assert_eq!(
+                build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]),
+                format!("KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=b M:15.9949 MINPROB=0.5 {echo}MAXTHREADS=1 ")
+            );
+        }
     }
 
     /// FragPipe's default PTMProphet-rs command line reproduces the `options` string PTMProphet

@@ -107,7 +107,7 @@ attribute of the output's `<ptmprophet_summary>` echoes the PTMProphet spellings
 | `--c-ions <IONS>` | `CIONS=<IONS>` | `x`/`y`/`z`, comma-separated (`y,z`). Default `y`; PTMProphet defaults to `y`, or `z` for ETD spectra. |
 | `--no-stack` | `NOSTACK` | No two modifications on the same residue. |
 | `--min-o 0` | `MINO=0` | The only value accepted; others are rejected. |
-| `--max-frag-z <Z>` | `MAXFRAGZ=<Z>` | `0` (default) or below: the highest fragment charge is the precursor charge plus `Z`, at least 1. A positive value is rejected. Give a negative value as `--max-frag-z=-1`. |
+| `--max-frag-z <Z>` | `MAXFRAGZ=<Z>` | The highest fragment charge, at least 1 and at most the precursor charge. Above 0: `Z`, so `--max-frag-z 1` matches 1+ fragments only. `0` (default) or below: the precursor charge plus `Z`. Give a negative value as `--max-frag-z=-1`. |
 | `--mod-prec 0` | `MODPREC=0` | The only value accepted; others are rejected. Modification masses are matched and written at integer precision. |
 | `--threads`/`-j <N>` | `MAXTHREADS=<N>` | Default: all logical CPUs (PTMProphet: 1). Output does not depend on it, and `options` always shows FragPipe's `MAXTHREADS=1`. |
 | `--filelist <FILE>` | `<input_file> [<output_file>]` | One pepXML and its mzML per line, each with its own EM model, as from one PTMProphet run per file. Output goes to `*.mod.pep.xml` beside the input. |
@@ -121,7 +121,6 @@ PTMProphet options PTMProphet-rs does not implement. PTMProphet-rs rejects each 
 | No `STATIC`: a fragment mass offset and tolerance estimated for each PSM | `--static` is required. |
 | `MINO=` other than 0, with the MINO correction (`min_o_factors`, adjusted `mean_best_prob`) | `--min-o` accepts only 0. |
 | `MODPREC=` other than 0 | `--mod-prec` accepts only 0. |
-| `MAXFRAGZ=` above 0: the fragment charge capped at `Z` | `--max-frag-z` accepts only 0 or below. |
 | `LABILITY`, `DIRECT`, `AUTODIRECT`, `IFRAGS`, `DENOISE`, `QUANTMODE`, `OSCOREMODE` | Not implemented. |
 | `MASSDIFFMODE`, `MASSOFFSET=`, `EXCLUDEMASSDIFFMIN=`, `EXCLUDEMASSDIFFMAX=` | Not implemented. |
 | `DALTONTOL=` | Not implemented; the fragment tolerance is in ppm only. |
@@ -154,6 +153,9 @@ PTMProphet options PTMProphet-rs does not implement. PTMProphet-rs rejects each 
   - `assumed_charge="0"`: PTMProphet matches no fragment ions. PTMProphet-rs matches charge 1.
     PTMProphet-rs also reads a missing `assumed_charge` as 0; PTMProphet does not handle a missing
     one.
+
+  For 1+ fragments only, give `--max-frag-z 1`. A large negative `Z` such as `--max-frag-z=-10`
+  gives charge 1 in PTMProphet-rs but every charge up to the precursor charge in PTMProphet.
 - **Existing results.** PTMProphet-rs always keeps PTMProphet results already in the input pepXML,
   as PTMProphet does under `KEEPOLD`, so `options` always shows `KEEPOLD`.
 - **Version attribute.** `<ptmprophet_summary version="…">` reads
