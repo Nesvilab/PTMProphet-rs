@@ -1,11 +1,10 @@
 Third-party licenses
 ====================
 
-The Rust crates the ptmprophet-rs release builds are made from (a few listed
-crates are not linked into either), grouped by license, including the C code
-and data those crates compile in. The Rust standard library is listed in
-licenses/Rust-standard-library.html. PTMProphet-rs's own license is in
-COPYING.LESSER and COPYING, and NOTICE lists the TPP files it derives from.
+The Rust crates of the ptmprophet-rs release builds, by license, with the C
+code and data they compile in. The Apache License 2.0 is in
+licenses/Apache-2.0.txt, the Rust standard library's licenses in
+licenses/Rust-standard-library.html.
 {{#each licenses}}
 
 --------------------------------------------------------------------------------
@@ -22,6 +21,11 @@ MISSING: no license file found for {{{crate.name}}} {{{crate.version}}}, so this
 {{/each}}
 {{/if}}
 {{/unless}}
+{{#if (eq id "Apache-2.0")}}
+
+Text: licenses/Apache-2.0.txt
+{{else}}
 
 {{{text}}}
+{{/if}}
 {{/each}}
