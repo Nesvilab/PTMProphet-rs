@@ -63,6 +63,9 @@ Either way:
   `licenses/Rust-standard-library.html` at the root of each zip, and stops at a commit without
   `about.toml` or `about.hbs` at the root, or whose `about.toml` `targets` lacks the target it builds
   (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`).
+- It copies `licenses/` into each zip's `licenses/`. `about.hbs` gives the Apache License 2.0 by a
+  `Text: licenses/Apache-2.0.txt` line instead of its text, and the build stops when the list names a
+  file that `licenses/` lacks. Keep the license texts in `licenses/` word for word.
 
 ## Linux builds: glibc 2.28 floor
 

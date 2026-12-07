@@ -206,6 +206,7 @@ compatible with version 3.
   upstream license notice. Each source file's header names its own upstream files and holders.
 
 Release zips also carry `THIRD-PARTY-LICENSES.txt`, the licenses of the Rust crates compiled into
-the program, and `licenses/Rust-standard-library.html`, the licenses of the Rust standard library.
+the program, `licenses/Apache-2.0.txt`, which that list names, and
+`licenses/Rust-standard-library.html`, the licenses of the Rust standard library.
 The build writes `THIRD-PARTY-LICENSES.txt` with cargo-about from [`about.toml`](about.toml) and
 [`about.hbs`](about.hbs).
