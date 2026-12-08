@@ -68,7 +68,7 @@ pub fn build_psm_block(
         }
         let (nig, localized) = mpx.info_gain(t);
         if nig >= 0.0 {
-            let mbp = mean_best_prob(tr);
+            let mbp = written_mean_best_prob(mpx, t, tr);
             rocs.push((
                 t,
                 RocInfoLocs::new(localized as f32, nig as f32, mbp as f32, spec_prob as f32, tr.nmods as f32),
@@ -306,7 +306,7 @@ fn build_analysis_result(config: &Config, mpx: &Mpx) -> Option<String> {
             mt.ptm_label, prior_str, ptm_pep
         );
         // mean_best_prob (mean of the top-nmods probs); norm_info_gain + localized_mods.
-        let mbp = mean_best_prob(tr);
+        let mbp = written_mean_best_prob(mpx, t, tr);
         let (nig, localized) = mpx.info_gain(t);
         let _ = writeln!(s, "<parameter name=\"mean_best_prob\" value=\"{:.4}\"/>", mbp);
         let _ = writeln!(s, "<parameter name=\"norm_info_gain\" value=\"{:.4}\"/>", nig);
@@ -492,6 +492,15 @@ fn fmt_g8(x: f64) -> String {
     crate::fmt::fmt_g(x, 8)
 }
 
+/// [`mean_best_prob`], except for a type soft `--blocks-cleavage` acts on, where the written sites
+/// need not be the most probable: there the mean of the written sites' probabilities.
+fn written_mean_best_prob(mpx: &Mpx, t: usize, tr: &crate::mpx::TypeResult) -> f64 {
+    match mpx.soft_cut_end_written_probs(t) {
+        Some(probs) if !probs.is_empty() => probs.iter().sum::<f64>() / probs.len() as f64,
+        _ => mean_best_prob(tr),
+    }
+}
+
 fn mean_best_prob(tr: &crate::mpx::TypeResult) -> f64 {
     let mut probs: Vec<f64> = tr.scores.values().map(|s| s.prob).collect();
     probs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
@@ -621,6 +630,9 @@ mod tests {
             mod_prec: 0,
             min_o: 0,
             max_frag_z: 0,
+            skip_ions: Vec::new(),
+            blocks_cleavage: Vec::new(),
+            blocks_cleavage_hard: false,
             threads: None,
             nostack: true,
             static_tol: true,

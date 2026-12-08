@@ -38,7 +38,7 @@ use crate::em::kdmodel::KdModel;
 use crate::em::train::EmEvidence;
 use crate::error::{PtmProphetRsError, Result};
 use crate::mpx::Mpx;
-use crate::pepxml::index::InputIndex;
+use crate::pepxml::index::{InputIndex, Specificity};
 use crate::pepxml::psm::{for_each_psm, PsmRecord};
 use crate::pepxml::roc::InfoLocs as RocInfoLocs;
 use crate::spectrum::mzml::{MzmlReader, Spectrum};
@@ -51,6 +51,8 @@ struct WorkItem<'a> {
     psm: PsmRecord,
     mpx: Mpx<'a>,
     processed: bool,
+    /// What `--blocks-cleavage` did to this PSM; `None` where it did nothing.
+    cut_end: Option<CutEnd>,
 }
 
 /// One input pepXML's processed work, carried from the match pass through to its own output write.
@@ -85,7 +87,7 @@ pub fn run(config: &Config) -> Result<()> {
 
     // PASS A — scan every input once: one combined index (merged mod tables + probability hash) and
     // each file's probability-gated PSM list, in file order.
-    let (index, per_file_psms) = scan_all_inputs(config)?;
+    let (index, scanned) = scan_all_inputs(config)?;
     timer.mark_n("scan_all_inputs (PASS A)", n_files);
 
     // Per file: build its work items (all borrow `&config.mods`) and match fragments once. Each
@@ -93,11 +95,19 @@ pub fn run(config: &Config) -> Result<()> {
     // `Mpx` persist into that file's own EM train and output write.
     let mut files: Vec<FileWork> = Vec::with_capacity(n_files);
     let mut total_items = 0usize;
-    for (i, (spec, psms)) in config.inputs.iter().zip(per_file_psms).enumerate() {
-        let mut items = build_work_items(config, &index, psms);
+    let mut cut_ends = CutEndCounts::default();
+    for (i, (spec, file)) in config.inputs.iter().zip(scanned).enumerate() {
+        if !config.blocks_cleavage.is_empty() && !file.enzyme.iter().any(|s| s.c_term) {
+            log::warn!(
+                "No enzyme in the <sample_enzyme> of {} cuts after a residue (Lys-N, Asp-N or a nonspecific search), so --blocks-cleavage changes nothing for its PSMs",
+                spec.pep_xml.display()
+            );
+        }
+        let mut items = build_work_items(config, &index, &file.enzyme, file.psms);
         let store = load_store(&items)?;
         process_all(&mut items, &store);
         drop(store);
+        cut_ends.add_acted_on(&items);
         total_items += items.len();
         if n_files > 1 {
             log::info!(
@@ -131,6 +141,7 @@ pub fn run(config: &Config) -> Result<()> {
         }
 
         let contributions = build_contributions(&mut fw.items, config, &index, &model);
+        cut_ends.add_soft_calls(&fw.items);
 
         // Assemble blocks (last-wins on a duplicate scan, in input order) and the ROC accumulator
         // (prob-weighted InfoLocs per mod type, pushed in input order).
@@ -152,6 +163,9 @@ pub fn run(config: &Config) -> Result<()> {
         });
     }
     timer.mark_n("per-file EM train + build (PASS B+C)", n_files);
+    if !config.blocks_cleavage.is_empty() {
+        cut_ends.log(config.blocks_cleavage_hard);
+    }
 
     // Free the per-file match state before the write fan-out (the blocks are self-contained Strings).
     drop(files);
@@ -227,20 +241,29 @@ fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+/// One input pepXML's PASS A result.
+struct ScannedFile {
+    /// This file's own enzyme ([`InputIndex::enzyme`]): `--blocks-cleavage` judges its PSMs by it,
+    /// never by another file's.
+    enzyme: Vec<Specificity>,
+    /// Its probability-gated eligible PSMs, in file order.
+    psms: Vec<PsmRecord>,
+}
+
 /// PASS A — scan every input pepXML once, returning the combined [`InputIndex`] (mod tables +
-/// probability hash merged across all files) and, per file in input order, its probability-gated
-/// eligible PSMs with their mzML paths remapped onto any file-list overrides.
+/// probability hash merged across all files) and, per file in input order, its own enzyme and its
+/// probability-gated eligible PSMs with their mzML paths remapped onto any file-list overrides.
 ///
 /// Files are independent, so the read + XML parse + PSM collection runs **in parallel across files**
 /// (one of the few wholly-serial phases otherwise). The per-file results are then merged serially in
 /// file order, keeping the merge deterministic and the static-mod conflict check intact.
-fn scan_all_inputs(config: &Config) -> Result<(InputIndex, Vec<Vec<PsmRecord>>)> {
+fn scan_all_inputs(config: &Config) -> Result<(InputIndex, Vec<ScannedFile>)> {
     // Per file (parallel): read, parse the index, collect eligible PSMs, remap mzML paths.
-    let scanned: Vec<Result<(InputIndex, Vec<PsmRecord>)>> = par_map(&config.inputs, |spec| {
+    let scanned: Vec<Result<(InputIndex, ScannedFile)>> = par_map(&config.inputs, |spec| {
         let content = read_file(&spec.pep_xml)?;
         // Gate this file's PSMs by this file's own probabilities (the keys are unique per fraction,
         // so the merged hash would work too — but the per-file index keeps it self-contained).
-        let file_index = crate::pepxml::index::parse_index_from_content(&content)?;
+        let mut file_index = crate::pepxml::index::parse_index_from_content(&content)?;
         let mut psms = collect_eligible_psms(config, &file_index, &content);
         // The spectrum file comes solely from the file-list; stamp it onto every PSM (the pepXML's
         // own base_name/raw_data is never consulted).
@@ -248,16 +271,17 @@ fn scan_all_inputs(config: &Config) -> Result<(InputIndex, Vec<Vec<PsmRecord>>)>
         for p in &mut psms {
             p.data_file = mzml.clone();
         }
-        Ok((file_index, psms))
+        let enzyme = std::mem::take(&mut file_index.enzyme);
+        Ok((file_index, ScannedFile { enzyme, psms }))
     });
 
     // Merge serially in file order (deterministic; the static-mod conflict check fires here).
     let mut index = InputIndex::default();
     let mut per_file = Vec::with_capacity(config.inputs.len());
     for result in scanned {
-        let (file_index, psms) = result?;
+        let (file_index, file) = result?;
         crate::pepxml::index::merge_index(&mut index, file_index)?;
-        per_file.push(psms);
+        per_file.push(file);
     }
     Ok((index, per_file))
 }
@@ -279,14 +303,16 @@ fn collect_eligible_psms(config: &Config, index: &InputIndex, content: &str) -> 
 /// `Mpx::build` (peptide parse + candidate-site enumeration) is non-trivial per PSM, so it runs in
 /// parallel across the file's PSMs. Each PSM is moved out of `psms` via `mem::take` (no clone); the
 /// returned items preserve input order (load-bearing for the in-order EM harvest and ROC tables).
+/// `enzyme` is the PSMs' own file's, for `--blocks-cleavage` ([`apply_blocks_cleavage`]).
 fn build_work_items<'a>(
     config: &'a Config,
     index: &InputIndex,
+    enzyme: &[Specificity],
     mut psms: Vec<PsmRecord>,
 ) -> Vec<WorkItem<'a>> {
     par_map_mut(&mut psms, |slot| {
         let psm = std::mem::take(slot);
-        let mpx = Mpx::build(
+        let mut mpx = Mpx::build(
             config,
             &config.mods,
             &index.mods,
@@ -295,11 +321,119 @@ fn build_work_items<'a>(
             psm.charge,
             psm.calc_neut_mass,
         );
-        mpx.has_work().then_some(WorkItem { psm, mpx, processed: false })
+        let cut_end = apply_blocks_cleavage(config, enzyme, &psm, &mut mpx);
+        mpx.has_work().then_some(WorkItem { psm, mpx, processed: false, cut_end })
     })
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// `--blocks-cleavage`, before the match: where `enzyme` cut after the PSM's last residue, that
+/// residue is no site of a type that blocks the enzyme there (hard; soft with a candidate site next
+/// to it), or is written as one only on strong evidence (soft). What it did, or `None` where it did
+/// nothing.
+fn apply_blocks_cleavage(config: &Config, enzyme: &[Specificity], psm: &PsmRecord, mpx: &mut Mpx) -> Option<CutEnd> {
+    if config.blocks_cleavage.is_empty() {
+        return None;
+    }
+    let last = psm.pep_seq.chars().last()?.to_ascii_uppercase();
+    if !crate::pepxml::index::cut_after_end(enzyme, last, &psm.next_aa) {
+        return None;
+    }
+    let adjacent = if config.blocks_cleavage_hard {
+        if !mpx.drop_cut_end(&config.blocks_cleavage) {
+            return None;
+        }
+        false
+    } else {
+        let (marked, adjacent) = mpx.mark_cut_end(&config.blocks_cleavage);
+        if !marked && !adjacent {
+            return None;
+        }
+        adjacent
+    };
+    Some(CutEnd { searched_there: labelled_at_end(config, psm, last), adjacent })
+}
+
+/// What `--blocks-cleavage` did to one PSM ([`apply_blocks_cleavage`]).
+#[derive(Clone, Copy)]
+struct CutEnd {
+    /// The search had placed a blocking modification on the cut residue.
+    searched_there: bool,
+    /// Soft: the cut residue left the candidate sites of a type for a candidate site next to it.
+    adjacent: bool,
+}
+
+/// What `--blocks-cleavage` did over the run, counted over the PSMs whose spectrum was found (the
+/// others are written without localization): the PSMs it acted on (hard: their last residue left
+/// the candidate sites; soft: it is written as a site only at `SOFT_CUT_END_MIN_PROB` or more, or
+/// left out where a candidate site is next to it), those of them the search had placed a blocking
+/// modification on, and (soft) those left out for an adjacent site, those written at the cut residue
+/// and those whose probabilities alone would have put a mod there but got another site.
+#[derive(Default)]
+struct CutEndCounts {
+    acted_on: usize,
+    searched_there: usize,
+    adjacent: usize,
+    written_there: usize,
+    passed_over: usize,
+}
+
+impl CutEndCounts {
+    /// After the match: count one file's processed PSMs the rule acted on.
+    fn add_acted_on(&mut self, items: &[WorkItem]) {
+        for c in items.iter().filter(|it| it.processed).filter_map(|it| it.cut_end) {
+            self.acted_on += 1;
+            self.searched_there += usize::from(c.searched_there);
+            self.adjacent += usize::from(c.adjacent);
+        }
+    }
+
+    /// After the probabilities: count one file's processed PSMs whose cut residue soft mode wrote
+    /// as a site, or passed over for another.
+    fn add_soft_calls(&mut self, items: &[WorkItem]) {
+        for it in items.iter().filter(|it| it.processed && it.cut_end.is_some()) {
+            let (written, passed_over) = it.mpx.soft_cut_end_calls();
+            self.written_there += usize::from(written);
+            self.passed_over += usize::from(passed_over);
+        }
+    }
+
+    /// Log the counts: a heading line, then one indented line per count.
+    fn log(&self, hard: bool) {
+        let min_prob = crate::mpx::SOFT_CUT_END_MIN_PROB;
+        if hard {
+            log::info!(
+                "Cut ends (--blocks-cleavage hard): {} PSMs had the residue their peptide was cut at left out as a site",
+                self.acted_on
+            );
+        } else {
+            log::info!(
+                "Cut ends (--blocks-cleavage soft): {} PSMs had the residue their peptide was cut at limited as a site",
+                self.acted_on
+            );
+        }
+        log::info!("  {} PSMs of them had the modification there in the search", self.searched_there);
+        if !hard {
+            log::info!("  {} PSMs had it left out as a site, for a candidate site next to it", self.adjacent);
+            log::info!("  {} PSMs had it written as the site, at probability {min_prob} or more", self.written_there);
+            log::info!("  {} PSMs had it passed over for another site, below probability {min_prob}", self.passed_over);
+        }
+    }
+}
+
+/// Whether the search placed a `--blocks-cleavage` modification on the PSM's last residue `last`
+/// (its mass there is that residue's plus the type's shift, compared as `Mpx::build` does).
+fn labelled_at_end(config: &Config, psm: &PsmRecord, last: char) -> bool {
+    let len = psm.pep_seq.chars().count();
+    let (Some(&mass), Some(res)) = (psm.pep_mods.get(&len), crate::model::masses::residue_mono_mass(last)) else {
+        return false;
+    };
+    config
+        .blocks_cleavage
+        .iter()
+        .any(|b| b.residues.contains(&last) && mass.round() == (res + config.mods[b.mod_type].shift).round())
 }
 
 /// Decode every needed spectrum once, grouped by run file (each file decoded in parallel). A missing
@@ -433,7 +567,7 @@ pub fn read_em_evidence(config: &Config, index: &InputIndex) -> Result<EmEvidenc
             p.data_file = mzml.clone();
         }
     }
-    let mut items = build_work_items(config, index, psms);
+    let mut items = build_work_items(config, index, &index.enzyme, psms);
     let store = load_store(&items)?;
     process_all(&mut items, &store);
     Ok(harvest_in_order(&items))
@@ -457,7 +591,7 @@ mod tests {
             mod_string: "M:15.9949,STY:79.96633".into(),
             opt_string: String::new(),
             frag_tol: 10.0, em: 1, min_prob: 0.5,
-            mod_prec: 0, min_o: 0, max_frag_z: 0, threads: None, nostack: true,
+            mod_prec: 0, min_o: 0, max_frag_z: 0, skip_ions: Vec::new(), blocks_cleavage: Vec::new(), blocks_cleavage_hard: false, threads: None, nostack: true,
             static_tol: true,
             nions: vec![IonKind::B], cions: vec![IonKind::Y],
             inputs: vec![InputSpec { pep_xml: pep_xml.clone(), mzml, out: PathBuf::new() }],
