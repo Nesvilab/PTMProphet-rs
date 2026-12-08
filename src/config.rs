@@ -72,6 +72,33 @@ pub struct Cli {
     #[arg(long, value_name = "Z", default_value_t = 0)]
     pub max_frag_z: i32,
 
+    /// Fragment ions left out of the matching, at every charge: comma-separated `<series><length>`
+    /// (`b1,y1`), each a letter of `--n-ions`/`--c-ions` and a length in residues. An ion whose
+    /// unmodified form is under the scan range, or whose modified form a modification's own
+    /// fragment ions mimic, votes for the residue at its end whatever the spectrum says. Default:
+    /// none. PTMProphet-rs's own: PTMProphet has no such option.
+    #[arg(long, value_name = "IONS", default_value = "")]
+    pub skip_ions: String,
+
+    /// Modifications that stop the enzyme cutting at the residue they sit on (an acyl or sulfonyl
+    /// group, GlyGly, a label on a lysine put on before digestion): comma-separated `--mods`
+    /// entries (`KYS:422.16238`). Such a modification is not placed on the last residue of a
+    /// peptide the enzyme cut after that residue (K or R under trypsin; not at a protein's
+    /// C-terminus or before a no-cut residue) without the spectrum's support, as
+    /// `--blocks-cleavage-mode` says; a last residue that is its only place stays. The enzyme is the
+    /// pepXML's `<sample_enzyme>`. Default: none. PTMProphet-rs's own: PTMProphet has no such option.
+    #[arg(long, value_name = "MODS", default_value = "")]
+    pub blocks_cleavage: String,
+
+    /// How `--blocks-cleavage` treats the residue a peptide was cut at. `soft` (default): with a
+    /// candidate site next to it (`KK`, `YK`), as `hard` (only b(L−1) and y1 tell the two apart);
+    /// otherwise it stays a candidate and every probability is the spectrum's, and the modification
+    /// is written there only at a probability of 0.9 or more (labelled after the digestion, or cut
+    /// after the labelled residue), else on the most probable other site, at that site's own
+    /// probability. `hard`: it is no candidate, and the other sites share its probability.
+    #[arg(long, value_name = "MODE", default_value = "soft")]
+    pub blocks_cleavage_mode: String,
+
     /// Forbid two modifications on the same residue (PTMProphet `NOSTACK`).
     #[arg(long)]
     pub no_stack: bool,
@@ -132,6 +159,14 @@ pub struct Config {
     pub mod_prec: u32,   // --mod-prec (=0)
     pub min_o: i32,      // --min-o (=0)
     pub max_frag_z: i32, // --max-frag-z (=0)
+    /// `--skip-ions`: the (series, length in residues) pairs never matched, at any charge. Empty: none.
+    pub skip_ions: Vec<(IonKind, usize)>,
+    /// `--blocks-cleavage`: the indices into `mods` of the types that block the enzyme. Empty: none.
+    pub blocks_cleavage: Vec<usize>,
+    /// `--blocks-cleavage-mode hard`: the cut residue is no candidate. False (`soft`): it is no
+    /// candidate next to another candidate site, and otherwise is scored and written only at
+    /// [`crate::mpx::SOFT_CUT_END_MIN_PROB`] or more.
+    pub blocks_cleavage_hard: bool,
     /// Explicit `--threads N` (None = all logical CPUs). Wired into the worker pool at startup.
     pub threads: Option<usize>,
 
@@ -207,8 +242,19 @@ impl Config {
         // anything else at the boundary.
         let nions = parse_ion_series(&cli.n_ions, true)?;
         let cions = parse_ion_series(&cli.c_ions, false)?;
+        let skip_ions = parse_skip_ions(&cli.skip_ions, &nions, &cions)?;
 
         let mods = parse_mod_string(&cli.mods)?;
+        let blocks_cleavage = parse_blocks_cleavage(&cli.blocks_cleavage, &mods)?;
+        let blocks_cleavage_hard = match cli.blocks_cleavage_mode.trim() {
+            "soft" => false,
+            "hard" => true,
+            other => {
+                return Err(PtmProphetRsError::UnsupportedOption(format!(
+                    "--blocks-cleavage-mode '{other}': soft or hard"
+                )))
+            }
+        };
         let mod_string = cli.mods.clone();
         let opt_string = build_opt_string(&cli, frag_tol, &nions, &cions);
 
@@ -228,6 +274,9 @@ impl Config {
             mod_prec: cli.mod_prec,
             min_o: cli.min_o,
             max_frag_z: cli.max_frag_z,
+            skip_ions,
+            blocks_cleavage,
+            blocks_cleavage_hard,
             threads: cli.threads,
             nostack: cli.no_stack,
             static_tol: cli.static_tol,
@@ -391,6 +440,16 @@ fn build_opt_string(cli: &Cli, frag_tol: f64, nions: &[IonKind], cions: &[IonKin
     if cli.max_frag_z != 0 {
         s.push_str(&format!("MAXFRAGZ={} ", cli.max_frag_z));
     }
+    // `--skip-ions`, PTMProphet-rs's own, recorded so the output says which ions were left out.
+    let skip: String = cli.skip_ions.split(',').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(",");
+    if !skip.is_empty() {
+        s.push_str(&format!("SKIPIONS={skip} "));
+    }
+    // `--blocks-cleavage`, PTMProphet-rs's own, recorded the same way.
+    let blocks: String = cli.blocks_cleavage.split(',').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(",");
+    if !blocks.is_empty() {
+        s.push_str(&format!("BLOCKSCLEAVAGE={blocks} BLOCKSCLEAVAGEMODE={} ", cli.blocks_cleavage_mode.trim()));
+    }
     // FragPipe passed PTMProphet `MAXTHREADS=1` last; PTMProphet echoed it like every other token.
     s.push_str("MAXTHREADS=1 ");
     s
@@ -492,9 +551,103 @@ fn parse_ion_series(spec: &str, nterm: bool) -> Result<Vec<IonKind>> {
     Ok(out)
 }
 
+/// Parse `--skip-ions` (`"b1,y1"`) into (series, length) pairs, in input order. Each
+/// comma-separated piece is one lowercase ion letter of a series being matched (`nions`/`cions`)
+/// and a length of 1 or more residues; a piece may not repeat. Empty: nothing is skipped.
+fn parse_skip_ions(spec: &str, nions: &[IonKind], cions: &[IonKind]) -> Result<Vec<(IonKind, usize)>> {
+    let mut out: Vec<(IonKind, usize)> = Vec::new();
+    for piece in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let mut chars = piece.chars();
+        let kind = chars.next().filter(char::is_ascii_lowercase).and_then(IonKind::from_char);
+        let len = chars.as_str().parse::<usize>().ok().filter(|&n| n >= 1);
+        let (Some(kind), Some(len)) = (kind, len) else {
+            return Err(PtmProphetRsError::UnsupportedOption(format!(
+                "--skip-ions '{spec}': '{piece}' is not an ion letter and a length of 1 or more (e.g. b1,y1)"
+            )));
+        };
+        if !nions.contains(&kind) && !cions.contains(&kind) {
+            return Err(PtmProphetRsError::UnsupportedOption(format!(
+                "--skip-ions '{spec}': '{piece}' is of a series not matched (--n-ions/--c-ions)"
+            )));
+        }
+        if out.contains(&(kind, len)) {
+            return Err(PtmProphetRsError::UnsupportedOption(format!(
+                "--skip-ions '{spec}': '{piece}' is given more than once"
+            )));
+        }
+        out.push((kind, len));
+    }
+    Ok(out)
+}
+
+/// Parse `--blocks-cleavage` (`"KYS:422.16238"`) into indices of `mods`. Each comma-separated
+/// `<residues>:<shift>` names the residue type of `--mods` with that shift (within 1e-4) whose
+/// residues include all of the piece's (`K:422.16238` names `KYS:422.16238`). A piece that names no
+/// such type, or a terminal one (`n`/`c`), is an error; a type named twice is taken once.
+fn parse_blocks_cleavage(spec: &str, mods: &[ModType]) -> Result<Vec<usize>> {
+    let mut out: Vec<usize> = Vec::new();
+    for piece in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let found = piece.rsplit_once(':').and_then(|(aas, shift)| {
+            let shift: f64 = shift.trim().parse().ok()?;
+            let aas: Vec<char> = aas.trim().chars().collect();
+            if aas.is_empty() || !aas.iter().all(char::is_ascii_uppercase) {
+                return None;
+            }
+            mods.iter().position(|m| (m.shift - shift).abs() < 1e-4 && aas.iter().all(|c| m.aas.contains(c)))
+        });
+        let Some(t) = found else {
+            return Err(PtmProphetRsError::UnsupportedOption(format!(
+                "--blocks-cleavage '{spec}': '{piece}' is no residue modification of --mods (give it as \
+                 there, e.g. KYS:422.16238)"
+            )));
+        };
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_cleavage_names_residue_types_of_mods() {
+        let mods = parse_mod_string("M:15.9949,n:42.0106,KYS:422.16238").unwrap();
+        assert!(parse_blocks_cleavage("", &mods).unwrap().is_empty());
+        assert_eq!(parse_blocks_cleavage("KYS:422.16238", &mods).unwrap(), vec![2]);
+        assert_eq!(parse_blocks_cleavage("K:422.16238, SYK:422.162380,KYS:422.16238", &mods).unwrap(), vec![2]);
+        for bad in ["KYS:422.2", "R:422.16238", "n:42.0106", "KYS", "KYS:abc", "kys:422.16238"] {
+            assert!(parse_blocks_cleavage(bad, &mods).is_err(), "{bad}");
+        }
+        let c = cli(&["--static", "--mods", "KYS:422.16238", "--blocks-cleavage", "KYS:422.16238"]).unwrap();
+        assert_eq!(
+            build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]),
+            "KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=b KYS:422.16238 MINPROB=0.5 BLOCKSCLEAVAGE=KYS:422.16238 BLOCKSCLEAVAGEMODE=soft MAXTHREADS=1 "
+        );
+        let c = cli(&["--static", "--mods", "KYS:422.16238", "--blocks-cleavage", "KYS:422.16238", "--blocks-cleavage-mode", "hard"]).unwrap();
+        assert!(build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]).contains("BLOCKSCLEAVAGEMODE=hard "));
+        // A mode other than soft or hard fails at startup.
+        let err = from_cli_error(&["--static", "--mods", "KYS:422.16238", "--blocks-cleavage-mode", "medium"]);
+        assert!(err.contains("soft or hard"), "{err}");
+    }
+
+    #[test]
+    fn skip_ions_parses_and_validates() {
+        let (b, y) = (&[IonKind::B][..], &[IonKind::Y][..]);
+        assert!(parse_skip_ions("", b, y).unwrap().is_empty());
+        assert_eq!(parse_skip_ions("b1,y1", b, y).unwrap(), vec![(IonKind::B, 1), (IonKind::Y, 1)]);
+        assert_eq!(parse_skip_ions(" y1 , y2", b, y).unwrap(), vec![(IonKind::Y, 1), (IonKind::Y, 2)]);
+        for bad in ["y", "y0", "1", "Y1", "q1", "y-1", "y1,y1", "a1", "z1"] {
+            assert!(parse_skip_ions(bad, b, y).is_err(), "{bad}");
+        }
+        let c = cli(&["--static", "--mods", "M:15.9949", "--skip-ions", "b1, y1"]).unwrap();
+        assert_eq!(
+            build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]),
+            "KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=b M:15.9949 MINPROB=0.5 SKIPIONS=b1,y1 MAXTHREADS=1 "
+        );
+    }
 
     #[test]
     fn ion_series_parses_and_validates() {

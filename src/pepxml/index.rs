@@ -40,6 +40,44 @@ pub struct InputIndex {
     pub spec_prob: HashMap<String, f64>,
     pub mods: ModTables,
     pub num_spectrum_queries: usize,
+    /// The search's enzyme: each `<specificity>` of its `<sample_enzyme>`, once.
+    pub enzyme: Vec<Specificity>,
+}
+
+/// One `<specificity>` of a search's `<sample_enzyme>`: the residues it cuts at (`cut`), the
+/// residues that stop it (`no_cut`: after the cut residue for sense C, before it for sense N), and
+/// whether it cuts after its residue (`sense="C"`, trypsin) or before it (`sense="N"`, Asp-N).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Specificity {
+    pub cut: Vec<char>,
+    pub no_cut: Vec<char>,
+    pub c_term: bool,
+}
+
+impl Specificity {
+    /// Whether this specificity cleaves between `pre` and `post`.
+    fn cleaves(&self, pre: char, post: char) -> bool {
+        if self.c_term {
+            self.cut.contains(&pre) && !self.no_cut.contains(&post)
+        } else {
+            self.cut.contains(&post) && !self.no_cut.contains(&pre)
+        }
+    }
+}
+
+/// Whether a peptide ending in `last` was made by the enzyme cutting after that residue in every
+/// protein it maps to: `next` holds the residue after the peptide in each (`peptide_next_aa`, `-` at
+/// a protein's C-terminus). True when every `next` is a residue that a sense-C specificity cleaves
+/// before, after `last`, and that no sense-N specificity cleaves before (it could have made the end
+/// whatever `last` carries). False at a protein's C-terminus (nothing was cut), before a no-cut
+/// residue, with no `next` known, and under an enzyme that cuts after nothing.
+pub fn cut_after_end(enzyme: &[Specificity], last: char, next: &[char]) -> bool {
+    !next.is_empty()
+        && next.iter().all(|&post| {
+            post != '-'
+                && enzyme.iter().any(|s| s.c_term && s.cleaves(last, post))
+                && !enzyme.iter().any(|s| !s.c_term && s.cleaves(last, post))
+        })
 }
 
 /// C-locale `atof` equivalent: parse a leading numeric prefix, ignoring trailing junk.
@@ -157,6 +195,11 @@ pub fn merge_index(into: &mut InputIndex, from: InputIndex) -> Result<()> {
     for (k, p) in from.spec_prob {
         into.spec_prob.entry(k).or_insert(p);
     }
+    for s in from.enzyme {
+        if !into.enzyme.contains(&s) {
+            into.enzyme.push(s);
+        }
+    }
     into.num_spectrum_queries += from.num_spectrum_queries;
     Ok(())
 }
@@ -256,6 +299,17 @@ pub fn parse_index_from_content(content: &str) -> Result<InputIndex> {
                 spectrum_name.clear();
                 spec_prob = -1.0;
             }
+            "specificity" if tag.start => {
+                let letters = |a: &str| tag.get(a).unwrap_or("").chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).collect::<Vec<char>>();
+                let s = Specificity {
+                    cut: letters("cut"),
+                    no_cut: letters("no_cut"),
+                    c_term: !tag.get("sense").unwrap_or("C").eq_ignore_ascii_case("N"),
+                };
+                if !s.cut.is_empty() && !idx.enzyme.contains(&s) {
+                    idx.enzyme.push(s);
+                }
+            }
             _ => {}
         }
     });
@@ -271,6 +325,41 @@ mod tests {
     use super::*;
     use crate::model::masses::IonKind;
     use std::path::PathBuf;
+
+    fn spec(cut: &str, no_cut: &str, c_term: bool) -> Specificity {
+        Specificity { cut: cut.chars().collect(), no_cut: no_cut.chars().collect(), c_term }
+    }
+
+    #[test]
+    fn the_enzyme_is_read_from_sample_enzyme_once() {
+        let xml = concat!(
+            "<msms_run_summary><sample_enzyme name=\"stricttrypsin\">\n<specificity cut=\"KR\" no_cut=\"\" sense=\"C\"/>\n</sample_enzyme></msms_run_summary>\n",
+            "<msms_run_summary><sample_enzyme name=\"stricttrypsin\">\n<specificity cut=\"KR\" no_cut=\"\" sense=\"C\"/>\n</sample_enzyme></msms_run_summary>\n",
+            "<msms_run_summary><sample_enzyme name=\"trypsin\">\n<specificity cut=\"KR\" no_cut=\"P\" sense=\"C\"/>\n</sample_enzyme></msms_run_summary>\n",
+        );
+        let idx = parse_index_from_content(xml).unwrap();
+        assert_eq!(idx.enzyme, vec![spec("KR", "", true), spec("KR", "P", true)]);
+    }
+
+    #[test]
+    fn a_cut_after_end_is_one_only_a_cut_after_the_last_residue_made() {
+        let strict = [spec("KR", "", true)];
+        // Cut after K or R, in every protein the peptide maps to.
+        assert!(cut_after_end(&strict, 'K', &['A']));
+        assert!(cut_after_end(&strict, 'R', &['G', 'P']));
+        // A protein's C-terminus in any of them, an unknown next residue, a last residue not cut after.
+        assert!(!cut_after_end(&strict, 'K', &['A', '-']));
+        assert!(!cut_after_end(&strict, 'K', &[]));
+        assert!(!cut_after_end(&strict, 'S', &['A']));
+        // Trypsin that does not cut before P; an enzyme that cuts before its residue; none at all.
+        let trypsin = [spec("KR", "P", true)];
+        assert!(!cut_after_end(&trypsin, 'K', &['P']) && cut_after_end(&trypsin, 'K', &['A']));
+        assert!(!cut_after_end(&[spec("K", "", false)], 'K', &['K']));
+        assert!(!cut_after_end(&[], 'K', &['A']));
+        // Trypsin with Asp-N: before a D either could have made the end.
+        let two = [spec("KR", "", true), spec("D", "", false)];
+        assert!(!cut_after_end(&two, 'K', &['D']) && cut_after_end(&two, 'K', &['E']));
+    }
 
     #[test]
     fn atof_lenient() {
@@ -366,6 +455,9 @@ mod tests {
             mod_prec: 0,
             min_o: 0,
             max_frag_z: 0,
+            skip_ions: Vec::new(),
+            blocks_cleavage: Vec::new(),
+            blocks_cleavage_hard: false,
             threads: None,
             nostack: true,
             static_tol: true,
