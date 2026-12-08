@@ -40,8 +40,19 @@ pub struct InputIndex {
     pub spec_prob: HashMap<String, f64>,
     pub mods: ModTables,
     pub num_spectrum_queries: usize,
-    /// The search's enzyme: each `<specificity>` of its `<sample_enzyme>`, once.
+    /// This pepXML's enzyme: each `<specificity>` of its `<sample_enzyme>`, once, leaving out a
+    /// nonspecific one ([`is_nonspecific`]). Not merged by [`merge_index`]: each file's PSMs are
+    /// judged by their own file's enzyme.
     pub enzyme: Vec<Specificity>,
+}
+
+/// The 20 standard amino acids. A `<specificity>` that cuts at all of them cuts anywhere.
+const STANDARD_AAS: &str = "ACDEFGHIKLMNPQRSTVWY";
+
+/// Whether a `<sample_enzyme>` cuts anywhere, so no end of a peptide says the enzyme cut there:
+/// `fidelity="nonspecific"`, or a `<specificity>` that cuts at every standard residue.
+fn is_nonspecific(fidelity: Option<&str>, cut: &[char]) -> bool {
+    fidelity.is_some_and(|f| f.eq_ignore_ascii_case("nonspecific")) || STANDARD_AAS.chars().all(|aa| cut.contains(&aa))
 }
 
 /// One `<specificity>` of a search's `<sample_enzyme>`: the residues it cuts at (`cut`), the
@@ -67,16 +78,19 @@ impl Specificity {
 
 /// Whether a peptide ending in `last` was made by the enzyme cutting after that residue in every
 /// protein it maps to: `next` holds the residue after the peptide in each (`peptide_next_aa`, `-` at
-/// a protein's C-terminus). True when every `next` is a residue that a sense-C specificity cleaves
-/// before, after `last`, and that no sense-N specificity cleaves before (it could have made the end
-/// whatever `last` carries). False at a protein's C-terminus (nothing was cut), before a no-cut
-/// residue, with no `next` known, and under an enzyme that cuts after nothing.
-pub fn cut_after_end(enzyme: &[Specificity], last: char, next: &[char]) -> bool {
+/// a protein's C-terminus, `None` where the pepXML does not give it). True when every `next` is a
+/// residue that a sense-C specificity cleaves before, after `last`, and that no sense-N specificity
+/// cleaves before (it could have made the end whatever `last` carries). False at a protein's
+/// C-terminus (nothing was cut), before a no-cut residue, with any `next` unknown, and under an
+/// enzyme that cuts after nothing.
+pub fn cut_after_end(enzyme: &[Specificity], last: char, next: &[Option<char>]) -> bool {
     !next.is_empty()
         && next.iter().all(|&post| {
-            post != '-'
-                && enzyme.iter().any(|s| s.c_term && s.cleaves(last, post))
-                && !enzyme.iter().any(|s| !s.c_term && s.cleaves(last, post))
+            post.is_some_and(|post| {
+                post != '-'
+                    && enzyme.iter().any(|s| s.c_term && s.cleaves(last, post))
+                    && !enzyme.iter().any(|s| !s.c_term && s.cleaves(last, post))
+            })
         })
 }
 
@@ -195,11 +209,6 @@ pub fn merge_index(into: &mut InputIndex, from: InputIndex) -> Result<()> {
     for (k, p) in from.spec_prob {
         into.spec_prob.entry(k).or_insert(p);
     }
-    for s in from.enzyme {
-        if !into.enzyme.contains(&s) {
-            into.enzyme.push(s);
-        }
-    }
     into.num_spectrum_queries += from.num_spectrum_queries;
     Ok(())
 }
@@ -213,6 +222,8 @@ pub fn parse_index_from_content(content: &str) -> Result<InputIndex> {
     let mut spectrum_name = String::new();
     let mut spec_prob = -1.0_f64;
     let mut in_query = false;
+    // The current `<sample_enzyme>`'s `fidelity`, for its `<specificity>`s.
+    let mut fidelity: Option<String> = None;
 
     let mut err: Option<PtmProphetRsError> = None;
 
@@ -299,6 +310,9 @@ pub fn parse_index_from_content(content: &str) -> Result<InputIndex> {
                 spectrum_name.clear();
                 spec_prob = -1.0;
             }
+            "sample_enzyme" if tag.start => {
+                fidelity = tag.get("fidelity").map(str::to_string);
+            }
             "specificity" if tag.start => {
                 let letters = |a: &str| tag.get(a).unwrap_or("").chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).collect::<Vec<char>>();
                 let s = Specificity {
@@ -306,7 +320,7 @@ pub fn parse_index_from_content(content: &str) -> Result<InputIndex> {
                     no_cut: letters("no_cut"),
                     c_term: !tag.get("sense").unwrap_or("C").eq_ignore_ascii_case("N"),
                 };
-                if !s.cut.is_empty() && !idx.enzyme.contains(&s) {
+                if !s.cut.is_empty() && !is_nonspecific(fidelity.as_deref(), &s.cut) && !idx.enzyme.contains(&s) {
                     idx.enzyme.push(s);
                 }
             }
@@ -341,24 +355,55 @@ mod tests {
         assert_eq!(idx.enzyme, vec![spec("KR", "", true), spec("KR", "P", true)]);
     }
 
+    /// A nonspecific `<sample_enzyme>` (by its `fidelity`, or a `cut` of every residue) gives no
+    /// enzyme, so no peptide end counts as cut; a semispecific one keeps its specificity.
+    #[test]
+    fn a_nonspecific_enzyme_is_no_enzyme() {
+        let one = |enzyme: &str| parse_index_from_content(&format!("<msms_run_summary>{enzyme}</msms_run_summary>\n")).unwrap().enzyme;
+        assert!(one("<sample_enzyme name=\"x\" fidelity=\"nonspecific\">\n<specificity cut=\"KR\" sense=\"C\"/>\n</sample_enzyme>").is_empty());
+        assert!(one("<sample_enzyme name=\"x\">\n<specificity cut=\"ACDEFGHIKLMNPQRSTVWY\" sense=\"C\"/>\n</sample_enzyme>").is_empty());
+        assert_eq!(
+            one("<sample_enzyme name=\"trypsin\" fidelity=\"semispecific\">\n<specificity cut=\"KR\" no_cut=\"P\" sense=\"C\"/>\n</sample_enzyme>"),
+            vec![spec("KR", "P", true)]
+        );
+    }
+
+    /// Each file keeps its own enzyme: merging indices does not pool them.
+    #[test]
+    fn enzymes_are_not_merged_across_files() {
+        let file = |cut: &str| {
+            parse_index_from_content(&format!(
+                "<msms_run_summary><sample_enzyme name=\"e\">\n<specificity cut=\"{cut}\" sense=\"C\"/>\n</sample_enzyme></msms_run_summary>\n"
+            ))
+            .unwrap()
+        };
+        let mut merged = file("K");
+        merge_index(&mut merged, file("KR")).unwrap();
+        assert_eq!(merged.enzyme, vec![spec("K", "", true)], "the first file's own, not K plus KR");
+    }
+
     #[test]
     fn a_cut_after_end_is_one_only_a_cut_after_the_last_residue_made() {
+        let next = |aas: &str| aas.chars().map(Some).collect::<Vec<_>>();
         let strict = [spec("KR", "", true)];
         // Cut after K or R, in every protein the peptide maps to.
-        assert!(cut_after_end(&strict, 'K', &['A']));
-        assert!(cut_after_end(&strict, 'R', &['G', 'P']));
-        // A protein's C-terminus in any of them, an unknown next residue, a last residue not cut after.
-        assert!(!cut_after_end(&strict, 'K', &['A', '-']));
+        assert!(cut_after_end(&strict, 'K', &next("A")));
+        assert!(cut_after_end(&strict, 'R', &next("GP")));
+        // A protein's C-terminus in any of them, no next residue given, a last residue not cut after.
+        assert!(!cut_after_end(&strict, 'K', &next("A-")));
         assert!(!cut_after_end(&strict, 'K', &[]));
-        assert!(!cut_after_end(&strict, 'S', &['A']));
+        assert!(!cut_after_end(&strict, 'S', &next("A")));
+        // A protein whose next residue is unknown: the end may not be a cut.
+        assert!(!cut_after_end(&strict, 'K', &[Some('A'), None]));
+        assert!(!cut_after_end(&strict, 'K', &[None]));
         // Trypsin that does not cut before P; an enzyme that cuts before its residue; none at all.
         let trypsin = [spec("KR", "P", true)];
-        assert!(!cut_after_end(&trypsin, 'K', &['P']) && cut_after_end(&trypsin, 'K', &['A']));
-        assert!(!cut_after_end(&[spec("K", "", false)], 'K', &['K']));
-        assert!(!cut_after_end(&[], 'K', &['A']));
+        assert!(!cut_after_end(&trypsin, 'K', &next("P")) && cut_after_end(&trypsin, 'K', &next("A")));
+        assert!(!cut_after_end(&[spec("K", "", false)], 'K', &next("K")));
+        assert!(!cut_after_end(&[], 'K', &next("A")));
         // Trypsin with Asp-N: before a D either could have made the end.
         let two = [spec("KR", "", true), spec("D", "", false)];
-        assert!(!cut_after_end(&two, 'K', &['D']) && cut_after_end(&two, 'K', &['E']));
+        assert!(!cut_after_end(&two, 'K', &next("D")) && cut_after_end(&two, 'K', &next("E")));
     }
 
     #[test]

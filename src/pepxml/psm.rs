@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 
 use crate::pepxml::index::{atof, atoi, for_each_tag};
+use crate::pepxml::tag::Tag;
 
 /// One PSM (rank-1 hit) ready for localization.
 #[derive(Debug, Clone, Default)]
@@ -33,8 +34,9 @@ pub struct PsmRecord {
     /// mzML path for this PSM, assigned from the `--filelist` (never read from the pepXML).
     pub data_file: String,
     /// The residue after the peptide in each protein it maps to (`peptide_next_aa` of the rank-1
-    /// hit and of its `<alternative_protein>`s), `-` at a protein's C-terminus; empty if not given.
-    pub next_aa: Vec<char>,
+    /// hit and of its `<alternative_protein>`s), `-` at a protein's C-terminus, `None` for a protein
+    /// whose `peptide_next_aa` is not given.
+    pub next_aa: Vec<Option<char>>,
 }
 
 impl PsmRecord {
@@ -77,17 +79,13 @@ pub fn for_each_psm(content: &str, mut f: impl FnMut(&PsmRecord)) {
                     cur.calc_neut_mass = tag.get("calc_neutral_pep_mass").map(atof).unwrap_or(0.0);
                     cur.pep_mods.clear();
                     cur.next_aa.clear();
-                    if let Some(c) = tag.get("peptide_next_aa").and_then(|s| s.chars().next()) {
-                        cur.next_aa.push(c.to_ascii_uppercase());
-                    }
+                    cur.next_aa.push(next_aa(tag));
                 } else {
                     sh_go = false;
                 }
             }
-            "alternative_protein" if sh_go => {
-                if let Some(c) = tag.get("peptide_next_aa").and_then(|s| s.chars().next()) {
-                    cur.next_aa.push(c.to_ascii_uppercase());
-                }
+            "alternative_protein" if tag.start && sh_go => {
+                cur.next_aa.push(next_aa(tag));
             }
             "modification_info" if tag.start && sh_go => {
                 in_mod = true;
@@ -119,6 +117,11 @@ pub fn for_each_psm(content: &str, mut f: impl FnMut(&PsmRecord)) {
     });
 }
 
+/// A `<search_hit>`'s or `<alternative_protein>`'s `peptide_next_aa`, upper case; `None` if absent.
+fn next_aa(tag: &Tag) -> Option<char> {
+    tag.get("peptide_next_aa").and_then(|s| s.chars().next()).map(|c| c.to_ascii_uppercase())
+}
+
 /// Decode the five predefined XML entities in an attribute value, as the mzML reader does for the
 /// native IDs in its index, so the two compare equal.
 fn xml_unescape(value: &str) -> String {
@@ -144,15 +147,17 @@ mod tests {
             "<spectrum_query spectrum=\"a.7.7.2\" start_scan=\"7\" assumed_charge=\"2\">\n",
             "<search_hit hit_rank=\"1\" peptide=\"PEPKATK\" peptide_next_aa=\"A\" calc_neutral_pep_mass=\"600.0\">\n",
             "<alternative_protein protein=\"p2\" peptide_next_aa=\"-\"/>\n",
+            "<alternative_protein protein=\"p3\"></alternative_protein>\n",
             "<modification_info><mod_aminoacid_mass position=\"4\" mass=\"550.257\"/></modification_info>\n",
             "</search_hit>\n",
             "<search_hit hit_rank=\"2\" peptide=\"PEPKATR\" peptide_next_aa=\"G\" calc_neutral_pep_mass=\"600.0\">\n",
-            "<alternative_protein protein=\"p3\" peptide_next_aa=\"L\"/>\n",
+            "<alternative_protein protein=\"p4\" peptide_next_aa=\"L\"/>\n",
             "</search_hit>\n</spectrum_query>\n",
         );
         let mut got = Vec::new();
         for_each_psm(xml, |p| got.push(p.next_aa.clone()));
-        assert_eq!(got, vec![vec!['A', '-']], "the rank-1 hit's proteins only");
+        // p3 gives no next residue: unknown, once (its end tag adds nothing).
+        assert_eq!(got, vec![vec![Some('A'), Some('-'), None]], "the rank-1 hit's proteins only");
     }
 
     #[test]

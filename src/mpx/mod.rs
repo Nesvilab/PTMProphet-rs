@@ -24,7 +24,7 @@ pub mod combinatorics;
 
 use std::collections::BTreeMap;
 
-use crate::config::Config;
+use crate::config::{BlockingMod, Config};
 use crate::em::kdmodel::KdModel;
 use crate::em::train::EmEvidence;
 use crate::model::masses::{self, IonKind};
@@ -228,28 +228,77 @@ impl<'a> Mpx<'a> {
         }
     }
 
-    /// The types of `types` the `--blocks-cleavage` rule acts on: present on the PSM, with the
-    /// peptide's last residue `last` among its candidates and a place for each of its mods without it
-    /// (a last residue that is the only place is left alone).
-    fn cut_end_types(&self, types: &[usize]) -> Vec<usize> {
+    /// The mod types of `blocking` the `--blocks-cleavage` rule acts on: present on the PSM, blocking
+    /// at the peptide's last residue, with that residue among its candidates, and with a place left
+    /// for every mod on the PSM once it leaves the candidates of these types. Under `--no-stack` that
+    /// place is one residue per mod across all types, so a last residue that another type's mod
+    /// leaves the only place stays ([`Mpx::placeable`]). Types are taken in the order given, each
+    /// only while the places still fit.
+    fn cut_end_types(&self, blocking: &[BlockingMod]) -> Vec<usize> {
         let Some(last) = self.residues.len().checked_sub(1) else { return Vec::new() };
-        types
+        let mut sites: Vec<Vec<usize>> = self.types.iter().map(|t| t.sites.clone()).collect();
+        let mut acted = Vec::new();
+        for b in blocking {
+            let t = b.mod_type;
+            let applies = self.types.get(t).is_some_and(|tr| tr.nmods > 0 && tr.sites.contains(&last))
+                && b.residues.contains(&self.residues[last])
+                && !acted.contains(&t);
+            if !applies {
+                continue;
+            }
+            let kept = std::mem::take(&mut sites[t]);
+            sites[t] = kept.iter().copied().filter(|&s| s != last).collect();
+            if self.placeable(&sites) {
+                acted.push(t);
+            } else {
+                sites[t] = kept;
+            }
+        }
+        acted
+    }
+
+    /// Whether every mod on the PSM has a place among `sites` (candidate residues per type): each
+    /// type at least `nmods` of its own, and under `--no-stack` a different residue for every mod
+    /// across the types (a matching of mods to residues, found by augmenting paths).
+    fn placeable(&self, sites: &[Vec<usize>]) -> bool {
+        if self.types.iter().zip(sites).any(|(t, s)| s.len() < t.nmods) {
+            return false;
+        }
+        if !self.nostack {
+            return true;
+        }
+        // One slot per mod, holding its type's candidate residues.
+        let slots: Vec<&[usize]> = self
+            .types
             .iter()
-            .copied()
-            .filter(|&t| {
-                self.types.get(t).is_some_and(|tr| tr.nmods > 0 && tr.sites.len() > tr.nmods && tr.sites.contains(&last))
-            })
-            .collect()
+            .zip(sites)
+            .flat_map(|(t, s)| std::iter::repeat_n(s.as_slice(), t.nmods))
+            .collect();
+        fn assign(slot: usize, slots: &[&[usize]], holder: &mut [Option<usize>], seen: &mut [bool]) -> bool {
+            for &r in slots[slot] {
+                if seen[r] {
+                    continue;
+                }
+                seen[r] = true;
+                if holder[r].is_none_or(|other| assign(other, slots, holder, seen)) {
+                    holder[r] = Some(slot);
+                    return true;
+                }
+            }
+            false
+        }
+        let mut holder: Vec<Option<usize>> = vec![None; self.residues.len()];
+        (0..slots.len()).all(|slot| assign(slot, &slots, &mut holder, &mut vec![false; self.residues.len()]))
     }
 
     /// Hard `--blocks-cleavage`: take the peptide's last residue out of the candidate sites of the
-    /// mod types `types` (indices into the mod types) the rule acts on ([`Mpx::cut_end_types`]), so
-    /// the other sites share its probability. Call before [`Mpx::process`], and only for a peptide
-    /// the enzyme cut after its last residue (`pepxml::index::cut_after_end`): a modification that
-    /// stops the enzyme does not sit there. True if a type lost the residue.
-    pub fn drop_cut_end(&mut self, types: &[usize]) -> bool {
+    /// mod types of `blocking` the rule acts on ([`Mpx::cut_end_types`]), so the other sites share
+    /// its probability. Call before [`Mpx::process`], and only for a peptide the enzyme cut after
+    /// its last residue (`pepxml::index::cut_after_end`): a modification that stops the enzyme does
+    /// not sit there. True if a type lost the residue.
+    pub fn drop_cut_end(&mut self, blocking: &[BlockingMod]) -> bool {
         let last = self.residues.len().saturating_sub(1);
-        let acted = self.cut_end_types(types);
+        let acted = self.cut_end_types(blocking);
         for &t in &acted {
             self.types[t].sites.retain(|&s| s != last);
         }
@@ -269,10 +318,10 @@ impl<'a> Mpx<'a> {
     ///
     /// Called as [`Mpx::drop_cut_end`] is. Returns whether the rule marked a type, and whether it
     /// took the last residue out of one.
-    pub fn mark_cut_end(&mut self, types: &[usize]) -> (bool, bool) {
+    pub fn mark_cut_end(&mut self, blocking: &[BlockingMod]) -> (bool, bool) {
         let Some(last) = self.residues.len().checked_sub(1) else { return (false, false) };
         let (adjacent, apart): (Vec<usize>, Vec<usize>) = self
-            .cut_end_types(types)
+            .cut_end_types(blocking)
             .into_iter()
             .partition(|&t| last > 0 && self.types[t].sites.contains(&(last - 1)));
         for &t in &adjacent {
@@ -289,7 +338,7 @@ impl<'a> Mpx<'a> {
             return None;
         }
         let scores = &self.types[t].scores;
-        Some(self.positions(true)[t].iter().filter_map(|p| scores.get(p).map(|s| s.prob)).collect())
+        Some(self.localized_positions()[t].iter().filter_map(|p| scores.get(p).map(|s| s.prob)).collect())
     }
 
     /// After [`Mpx::compute_probs`], under soft `--blocks-cleavage`: whether the cut residue is
@@ -301,7 +350,7 @@ impl<'a> Mpx<'a> {
             return (false, false);
         }
         let last = self.residues.len().saturating_sub(1);
-        let (with_rule, without) = (self.positions(true), self.positions(false));
+        let (with_rule, without) = (self.localized_positions(), self.positions(false));
         let (mut written, mut passed_over) = (false, false);
         for &t in &self.cut_end_soft {
             let (w, wo) = (with_rule[t].contains(&last), without[t].contains(&last));
@@ -414,10 +463,21 @@ impl<'a> Mpx<'a> {
     /// The localized residue positions per type after [`Mpx::compute_probs`]: the top-`nmods`
     /// candidate sites by probability, `--no-stack` ⇒ at most one mod per residue across types.
     /// Under soft `--blocks-cleavage` ([`Mpx::mark_cut_end`]) the residue the peptide was cut at is
-    /// taken only at [`SOFT_CUT_END_MIN_PROB`] or more, unless no other place is left for a mod.
+    /// taken only at [`SOFT_CUT_END_MIN_PROB`] or more, unless no other place is left for a mod; and
+    /// where passing it over would leave a mod of any type unplaced (`--no-stack`: another type took
+    /// the site it went to), the positions are those without the rule.
     /// Positions are 0-based residue indices (sorted ascending per type).
     pub fn localized_positions(&self) -> Vec<Vec<usize>> {
-        self.positions(true)
+        let plain = self.positions(false);
+        if self.cut_end_soft.is_empty() {
+            return plain;
+        }
+        let soft = self.positions(true);
+        if soft.iter().zip(&plain).all(|(s, p)| s.len() >= p.len()) {
+            soft
+        } else {
+            plain
+        }
     }
 
     /// [`Mpx::localized_positions`], with the soft `--blocks-cleavage` rule applied or not.
@@ -1017,6 +1077,11 @@ mod tests {
         }
     }
 
+    /// A `--blocks-cleavage` of mod type `t`, blocking at `residues`.
+    fn blocks(t: usize, residues: &str) -> Vec<BlockingMod> {
+        vec![BlockingMod { mod_type: t, residues: residues.chars().collect() }]
+    }
+
     fn fragpipe_mods() -> Vec<ModType> {
         vec![
             ModType { aas: vec!['M'], shift: 15.9949, ptm_label: "M:15.9949".into() },
@@ -1088,7 +1153,7 @@ mod tests {
         let label = |pos: usize, res: f64| -> BTreeMap<usize, f64> { [(pos, res + probe)].into_iter().collect() };
         // AYPEPEK labelled on K7: Y2 is left, and becomes the call.
         let mut m = Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(7, 128.09496), 2, 0.0);
-        assert!(m.drop_cut_end(&[1]));
+        assert!(m.drop_cut_end(&blocks(1, "KYS")));
         assert_eq!((m.types[1].sites.clone(), m.types[1].nmods), (vec![1], 1));
         let y1_heavy = 128.09496 + probe + masses::MASS_H2O + masses::PROTON_FRAG;
         let spec = Spectrum { scan: 1, ms_level: 2, precursor_mz: 0.0, precursor_charge: 2, mz: vec![y1_heavy], intensity: vec![1000.0] };
@@ -1096,13 +1161,13 @@ mod tests {
         m.compute_probs(&KdModel::new("PTMProphet_Oscore"));
         assert_eq!(m.localized_positions()[1], vec![1]);
         assert_eq!(m.types[1].scores[&1].prob, 1.0);
-        assert!(!m.drop_cut_end(&[1]), "nothing more to take");
+        assert!(!m.drop_cut_end(&blocks(1, "KYS")), "nothing more to take");
         // PEPAAGK: the C-terminal K is the only place, and stays.
         let mut only = Mpx::build(&cfg(), &mt, &tb, "PEPAAGK", &label(7, 128.09496), 2, 0.0);
-        assert!(!only.drop_cut_end(&[1]) && only.types[1].sites == [6]);
+        assert!(!only.drop_cut_end(&blocks(1, "KYS")) && only.types[1].sites == [6]);
         // A type not named, or not on this PSM, is left as it is.
         let mut other = Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(7, 128.09496), 2, 0.0);
-        assert!(!other.drop_cut_end(&[0]) && other.types[1].sites == [1, 6]);
+        assert!(!other.drop_cut_end(&blocks(0, "M")) && other.types[1].sites == [1, 6]);
     }
 
     /// Soft `--blocks-cleavage`: the cut residue stays a scored candidate, and nothing is
@@ -1125,7 +1190,7 @@ mod tests {
                 .collect();
         };
         let mut m = Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(7, 128.09496), 2, 0.0);
-        assert_eq!(m.mark_cut_end(&[1]), (true, false));
+        assert_eq!(m.mark_cut_end(&blocks(1, "KYS")), (true, false));
         assert_eq!(m.types[1].sites, vec![1, 6], "the cut residue stays a candidate");
         // K7 favoured but below 0.9: Y2 is written, at its own 0.4 (also with K7 at 0.8).
         with_probs(&mut m, 0.4, 0.6);
@@ -1149,7 +1214,7 @@ mod tests {
         assert_eq!(plain.soft_cut_end_written_probs(1), None);
         // PEPAAGK: the C-terminal K is the only place; not marked, and written there.
         let mut only = Mpx::build(&cfg(), &mt, &tb, "PEPAAGK", &label(7, 128.09496), 2, 0.0);
-        assert_eq!(only.mark_cut_end(&[1]), (false, false));
+        assert_eq!(only.mark_cut_end(&blocks(1, "KYS")), (false, false));
         only.types[1].scores = [(6, SiteScore { prob: 1.0, ..Default::default() })].into_iter().collect();
         assert_eq!(only.localized_positions()[1], vec![6]);
     }
@@ -1168,21 +1233,97 @@ mod tests {
         let label = |pos: usize, res: f64| -> BTreeMap<usize, f64> { [(pos, res + probe)].into_iter().collect() };
         for (pep, left) in [("AYPEPKK", vec![1, 5]), ("AYPEPYK", vec![1, 5]), ("AYPEPSK", vec![1, 5]), ("PEPKK", vec![3])] {
             let mut m = Mpx::build(&cfg(), &mt, &tb, pep, &label(pep.len(), 128.09496), 2, 0.0);
-            assert_eq!(m.mark_cut_end(&[1]), (false, true), "{pep}");
+            assert_eq!(m.mark_cut_end(&blocks(1, "KYS")), (false, true), "{pep}");
             assert_eq!(m.types[1].sites, left, "{pep}");
             assert_eq!(m.soft_cut_end_written_probs(1), None, "{pep}: not soft");
         }
         // PEPKK left with K4 alone: the call, at probability 1.
         let mut kk = Mpx::build(&cfg(), &mt, &tb, "PEPKK", &label(5, 128.09496), 2, 0.0);
-        kk.mark_cut_end(&[1]);
+        kk.mark_cut_end(&blocks(1, "KYS"));
         let y1_heavy = 128.09496 + probe + masses::MASS_H2O + masses::PROTON_FRAG;
         kk.process(&Spectrum { scan: 1, ms_level: 2, precursor_mz: 0.0, precursor_charge: 2, mz: vec![y1_heavy], intensity: vec![1000.0] });
         kk.compute_probs(&KdModel::new("PTMProphet_Oscore"));
         assert_eq!((kk.localized_positions()[1].clone(), kk.types[1].scores[&3].prob), (vec![3], 1.0));
         // KYPEPAK: K1 and Y2 are two residues or more away from K7; soft.
         let mut apart = Mpx::build(&cfg(), &mt, &tb, "KYPEPAK", &label(7, 128.09496), 2, 0.0);
-        assert_eq!(apart.mark_cut_end(&[1]), (true, false));
+        assert_eq!(apart.mark_cut_end(&blocks(1, "KYS")), (true, false));
         assert_eq!(apart.types[1].sites, vec![0, 1, 6]);
+    }
+
+    /// `--blocks-cleavage` under `--no-stack`: the cut residue stays where taking it out would leave
+    /// a mod no residue of its own. AYPEPEK with phospho on Y2 and the probe on K7: without K7 the
+    /// probe could only go on Y2, which the phospho holds, so K7 stays (both modes). AYPESEK leaves
+    /// the probe S5, and K7 goes. With stacking allowed, Y2 is a place for both.
+    #[test]
+    fn the_cut_end_stays_where_another_mod_needs_the_other_place() {
+        let probe = 422.16238;
+        let mt = vec![
+            ModType { aas: vec!['S', 'T', 'Y'], shift: 79.96633, ptm_label: "STY:79.96633".into() },
+            ModType { aas: vec!['K', 'Y', 'S'], shift: probe, ptm_label: "KYS:422.16238".into() },
+        ];
+        let tb = ModTables::default();
+        let mods: BTreeMap<usize, f64> = [(2, 163.06333 + 79.96633), (7, 128.09496 + probe)].into_iter().collect();
+        let build = |config: &Config, pep: &'static str| Mpx::build(config, &mt, &tb, pep, &mods, 2, 0.0);
+
+        let mut hard = build(&cfg(), "AYPEPEK");
+        assert_eq!((hard.types[0].nmods, hard.types[1].nmods), (1, 1));
+        assert!(!hard.drop_cut_end(&blocks(1, "KYS")));
+        assert_eq!(hard.types[1].sites, vec![1, 6], "K7 stays: Y2 is the phospho's");
+        let mut soft = build(&cfg(), "AYPEPEK");
+        assert_eq!(soft.mark_cut_end(&blocks(1, "KYS")), (false, false));
+        assert_eq!(soft.types[1].sites, vec![1, 6]);
+
+        let mut room = build(&cfg(), "AYPESEK");
+        assert!(room.drop_cut_end(&blocks(1, "KYS")));
+        assert_eq!(room.types[1].sites, vec![1, 4], "S5 is left for the probe");
+
+        let mut stacked = build(&Config { nostack: false, ..cfg() }, "AYPEPEK");
+        assert!(stacked.drop_cut_end(&blocks(1, "KYS")));
+        assert_eq!(stacked.types[1].sites, vec![1]);
+    }
+
+    /// `--blocks-cleavage K:…` names the K of `KYS:…` only: a peptide ending in K is acted on, one
+    /// ending in Y or S is not.
+    #[test]
+    fn the_rule_acts_at_the_named_residues_only() {
+        let probe = 422.16238;
+        let mt = vec![ModType { aas: vec!['K', 'Y', 'S'], shift: probe, ptm_label: "KYS:422.16238".into() }];
+        let tb = ModTables::default();
+        let on = |pep: &str, res: f64| -> BTreeMap<usize, f64> { [(pep.len(), res + probe)].into_iter().collect() };
+        let mut k = Mpx::build(&cfg(), &mt, &tb, "SPEPEK", &on("SPEPEK", 128.09496), 2, 0.0);
+        assert!(k.drop_cut_end(&blocks(0, "K")));
+        let mut y = Mpx::build(&cfg(), &mt, &tb, "SPEPEY", &on("SPEPEY", 163.06333), 2, 0.0);
+        assert!(!y.drop_cut_end(&blocks(0, "K")) && y.types[0].sites == [0, 5]);
+        assert!(y.drop_cut_end(&blocks(0, "KY")));
+    }
+
+    /// Soft `--blocks-cleavage` never costs a mod its place when the sites are written. YSTK with the
+    /// probe (KYS), an ST mod and a T mod, one each: the rule passes K4 over for S2, the ST mod then
+    /// takes T3, and the T mod is left nothing. The positions without the rule are written instead.
+    #[test]
+    fn soft_positions_fall_back_when_passing_over_would_drop_a_mod() {
+        let mt = vec![
+            ModType { aas: vec!['K', 'Y', 'S'], shift: 422.16238, ptm_label: "KYS:422.16238".into() },
+            ModType { aas: vec!['S', 'T'], shift: 79.96633, ptm_label: "ST:79.96633".into() },
+            ModType { aas: vec!['T'], shift: 42.0106, ptm_label: "T:42.0106".into() },
+        ];
+        let tb = ModTables::default();
+        let mut m = Mpx::build(&cfg(), &mt, &tb, "YSTK", &BTreeMap::new(), 2, 0.0);
+        for t in &mut m.types {
+            t.nmods = 1;
+        }
+        assert_eq!(m.types.iter().map(|t| t.sites.clone()).collect::<Vec<_>>(), vec![vec![0, 1, 3], vec![1, 2], vec![2]]);
+        // Y1, S2, T3 still place one mod each: the rule marks the probe.
+        assert_eq!(m.mark_cut_end(&blocks(0, "KYS")), (true, false));
+        let set = |m: &mut Mpx, t: usize, probs: &[(usize, f64)]| {
+            m.types[t].scores = probs.iter().map(|&(p, prob)| (p, SiteScore { prob, ..Default::default() })).collect();
+        };
+        set(&mut m, 0, &[(0, 0.1), (1, 0.2), (3, 0.7)]);
+        set(&mut m, 1, &[(1, 0.6), (2, 0.4)]);
+        set(&mut m, 2, &[(2, 1.0)]);
+        assert!(m.positions(true)[2].is_empty(), "the rule alone would drop the T mod");
+        assert_eq!(m.localized_positions(), vec![vec![3], vec![1], vec![2]]);
+        assert_eq!(m.soft_cut_end_calls(), (true, false));
     }
 
     #[test]

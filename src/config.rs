@@ -82,11 +82,13 @@ pub struct Cli {
 
     /// Modifications that stop the enzyme cutting at the residue they sit on (an acyl or sulfonyl
     /// group, GlyGly, a label on a lysine put on before digestion): comma-separated `--mods`
-    /// entries (`KYS:422.16238`). Such a modification is not placed on the last residue of a
-    /// peptide the enzyme cut after that residue (K or R under trypsin; not at a protein's
-    /// C-terminus or before a no-cut residue) without the spectrum's support, as
-    /// `--blocks-cleavage-mode` says; a last residue that is its only place stays. The enzyme is the
-    /// pepXML's `<sample_enzyme>`. Default: none. PTMProphet-rs's own: PTMProphet has no such option.
+    /// entries (`KYS:422.16238`), or some of an entry's residues (`K:422.16238`: at K only). Such a
+    /// modification is not placed on the last residue of a peptide the enzyme cut after that residue
+    /// (K or R under trypsin; not at a protein's C-terminus, before a no-cut residue or before an
+    /// unknown one) without the spectrum's support, as `--blocks-cleavage-mode` says; a last residue
+    /// stays where taking it out would leave a modification no place (also across modifications
+    /// under `--no-stack`). The enzyme is each pepXML's own `<sample_enzyme>`; a nonspecific one gets
+    /// no rule. Default: none. PTMProphet-rs's own: PTMProphet has no such option.
     #[arg(long, value_name = "MODS", default_value = "")]
     pub blocks_cleavage: String,
 
@@ -161,8 +163,9 @@ pub struct Config {
     pub max_frag_z: i32, // --max-frag-z (=0)
     /// `--skip-ions`: the (series, length in residues) pairs never matched, at any charge. Empty: none.
     pub skip_ions: Vec<(IonKind, usize)>,
-    /// `--blocks-cleavage`: the indices into `mods` of the types that block the enzyme. Empty: none.
-    pub blocks_cleavage: Vec<usize>,
+    /// `--blocks-cleavage`: the residue types of `mods` that block the enzyme, each with the residues
+    /// it blocks at. Empty: none.
+    pub blocks_cleavage: Vec<BlockingMod>,
     /// `--blocks-cleavage-mode hard`: the cut residue is no candidate. False (`soft`): it is no
     /// candidate next to another candidate site, and otherwise is scored and written only at
     /// [`crate::mpx::SOFT_CUT_END_MIN_PROB`] or more.
@@ -187,6 +190,16 @@ pub struct Config {
     /// First input's output path. Retained for the test/validation helpers; the pipeline drives off
     /// `inputs`.
     pub out_file: PathBuf,
+}
+
+/// One `--blocks-cleavage` entry: a residue type of `--mods` and the residues at which it stops the
+/// enzyme (all of the type's for `KYS:422.16238`, the K alone for `K:422.16238`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockingMod {
+    /// Index into [`Config::mods`].
+    pub mod_type: usize,
+    /// The residues named for it, upper case, in the order given.
+    pub residues: Vec<char>,
 }
 
 impl Config {
@@ -559,7 +572,11 @@ fn parse_skip_ions(spec: &str, nions: &[IonKind], cions: &[IonKind]) -> Result<V
     for piece in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let mut chars = piece.chars();
         let kind = chars.next().filter(char::is_ascii_lowercase).and_then(IonKind::from_char);
-        let len = chars.as_str().parse::<usize>().ok().filter(|&n| n >= 1);
+        // Plain digits without a leading zero, so the piece is written to `options` as parsed.
+        let digits = chars.as_str();
+        let len = Some(digits)
+            .filter(|d| d.bytes().all(|b| b.is_ascii_digit()) && !d.starts_with('0'))
+            .and_then(|d| d.parse::<usize>().ok());
         let (Some(kind), Some(len)) = (kind, len) else {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
                 "--skip-ions '{spec}': '{piece}' is not an ion letter and a length of 1 or more (e.g. b1,y1)"
@@ -580,12 +597,13 @@ fn parse_skip_ions(spec: &str, nions: &[IonKind], cions: &[IonKind]) -> Result<V
     Ok(out)
 }
 
-/// Parse `--blocks-cleavage` (`"KYS:422.16238"`) into indices of `mods`. Each comma-separated
+/// Parse `--blocks-cleavage` (`"KYS:422.16238"`) into [`BlockingMod`]s. Each comma-separated
 /// `<residues>:<shift>` names the residue type of `--mods` with that shift (within 1e-4) whose
-/// residues include all of the piece's (`K:422.16238` names `KYS:422.16238`). A piece that names no
-/// such type, or a terminal one (`n`/`c`), is an error; a type named twice is taken once.
-fn parse_blocks_cleavage(spec: &str, mods: &[ModType]) -> Result<Vec<usize>> {
-    let mut out: Vec<usize> = Vec::new();
+/// residues include all of the piece's, and the residues of it that block the enzyme: `K:422.16238`
+/// names the K of `KYS:422.16238` only. A piece that names no such type, or a terminal one (`n`/`c`),
+/// is an error; a type named twice is one entry with the residues of both.
+fn parse_blocks_cleavage(spec: &str, mods: &[ModType]) -> Result<Vec<BlockingMod>> {
+    let mut out: Vec<BlockingMod> = Vec::new();
     for piece in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let found = piece.rsplit_once(':').and_then(|(aas, shift)| {
             let shift: f64 = shift.trim().parse().ok()?;
@@ -593,16 +611,24 @@ fn parse_blocks_cleavage(spec: &str, mods: &[ModType]) -> Result<Vec<usize>> {
             if aas.is_empty() || !aas.iter().all(char::is_ascii_uppercase) {
                 return None;
             }
-            mods.iter().position(|m| (m.shift - shift).abs() < 1e-4 && aas.iter().all(|c| m.aas.contains(c)))
+            let t = mods.iter().position(|m| (m.shift - shift).abs() < 1e-4 && aas.iter().all(|c| m.aas.contains(c)))?;
+            Some((t, aas))
         });
-        let Some(t) = found else {
+        let Some((mod_type, residues)) = found else {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
                 "--blocks-cleavage '{spec}': '{piece}' is no residue modification of --mods (give it as \
-                 there, e.g. KYS:422.16238)"
+                 there, e.g. KYS:422.16238, or name some of its residues, e.g. K:422.16238)"
             )));
         };
-        if !out.contains(&t) {
-            out.push(t);
+        if !out.iter().any(|b| b.mod_type == mod_type) {
+            out.push(BlockingMod { mod_type, residues: Vec::new() });
+        }
+        for entry in out.iter_mut().filter(|b| b.mod_type == mod_type) {
+            for &aa in &residues {
+                if !entry.residues.contains(&aa) {
+                    entry.residues.push(aa);
+                }
+            }
         }
     }
     Ok(out)
@@ -615,9 +641,12 @@ mod tests {
     #[test]
     fn blocks_cleavage_names_residue_types_of_mods() {
         let mods = parse_mod_string("M:15.9949,n:42.0106,KYS:422.16238").unwrap();
+        let blocking = |residues: &str| vec![BlockingMod { mod_type: 2, residues: residues.chars().collect() }];
         assert!(parse_blocks_cleavage("", &mods).unwrap().is_empty());
-        assert_eq!(parse_blocks_cleavage("KYS:422.16238", &mods).unwrap(), vec![2]);
-        assert_eq!(parse_blocks_cleavage("K:422.16238, SYK:422.162380,KYS:422.16238", &mods).unwrap(), vec![2]);
+        assert_eq!(parse_blocks_cleavage("KYS:422.16238", &mods).unwrap(), blocking("KYS"));
+        // Some of the type's residues: the rule acts at those only; a type named twice is one entry.
+        assert_eq!(parse_blocks_cleavage("K:422.16238", &mods).unwrap(), blocking("K"));
+        assert_eq!(parse_blocks_cleavage("K:422.16238, SK:422.162380", &mods).unwrap(), blocking("KS"));
         for bad in ["KYS:422.2", "R:422.16238", "n:42.0106", "KYS", "KYS:abc", "kys:422.16238"] {
             assert!(parse_blocks_cleavage(bad, &mods).is_err(), "{bad}");
         }
@@ -639,7 +668,8 @@ mod tests {
         assert!(parse_skip_ions("", b, y).unwrap().is_empty());
         assert_eq!(parse_skip_ions("b1,y1", b, y).unwrap(), vec![(IonKind::B, 1), (IonKind::Y, 1)]);
         assert_eq!(parse_skip_ions(" y1 , y2", b, y).unwrap(), vec![(IonKind::Y, 1), (IonKind::Y, 2)]);
-        for bad in ["y", "y0", "1", "Y1", "q1", "y-1", "y1,y1", "a1", "z1"] {
+        // Plain digits only: no sign, no leading zero, no space (each would be echoed as typed).
+        for bad in ["y", "y0", "1", "Y1", "q1", "y-1", "y+1", "y01", "y 1", "y1,y1", "a1", "z1"] {
             assert!(parse_skip_ions(bad, b, y).is_err(), "{bad}");
         }
         let c = cli(&["--static", "--mods", "M:15.9949", "--skip-ions", "b1, y1"]).unwrap();
