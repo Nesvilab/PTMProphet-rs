@@ -208,8 +208,7 @@ compatible with version 3.
 - [`NOTICE`](NOTICE): the TPP files PTMProphet-rs derives from, their copyright holders and the
   upstream license notice. Each source file's header names its own upstream files and holders.
 
-Release zips also carry `THIRD-PARTY-LICENSES.txt`, the licenses of the Rust crates compiled into
-the program, `licenses/Apache-2.0.txt`, which that list names, and
-`licenses/Rust-standard-library.html`, the licenses of the Rust standard library.
-The build writes `THIRD-PARTY-LICENSES.txt` with cargo-about from [`about.toml`](about.toml) and
-[`about.hbs`](about.hbs).
+FragPipe ships `THIRD-PARTY-LICENSES.txt` beside PTMProphet-rs: the licenses of the Rust crates
+compiled into the program and of the Rust standard library. FragPipe makes it
+(`FragPipe-GUI/scripts/third-party-licenses.py` of FragPipe); the release zips carry no list of their
+own.
