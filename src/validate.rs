@@ -120,7 +120,7 @@ mod tests {
             mod_string: "M:15.9949,STY:79.96633".into(),
             opt_string: String::new(),
             frag_tol: 10.0, em: 1, min_prob: 0.5,
-            mod_prec: 0, min_o: 0, max_frag_z: 0, skip_ions: Vec::new(), blocks_cleavage: Vec::new(), blocks_cleavage_hard: false, threads: None, nostack: true,
+            mod_prec: 0, min_o: 0, max_frag_z: 0, cleavage_site: crate::config::CleavageSite::Hard, threads: None, nostack: true,
             static_tol: true,
             nions: vec![IonKind::B], cions: vec![IonKind::Y],
             inputs: vec![InputSpec { pep_xml: pep_xml.clone(), mzml, out: PathBuf::new() }],

@@ -14,6 +14,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod config;
+pub mod digestion;
 pub mod error;
 pub mod fmt;
 pub mod pipeline;

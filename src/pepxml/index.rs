@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 
 use crate::config::Config;
+use crate::digestion::Specificity;
 use crate::error::{PtmProphetRsError, Result};
 use crate::pepxml::tag::Tag;
 
@@ -40,58 +41,48 @@ pub struct InputIndex {
     pub spec_prob: HashMap<String, f64>,
     pub mods: ModTables,
     pub num_spectrum_queries: usize,
-    /// This pepXML's enzyme: each `<specificity>` of its `<sample_enzyme>`, once, leaving out a
-    /// nonspecific one ([`is_nonspecific`]). Not merged by [`merge_index`]: each file's PSMs are
-    /// judged by their own file's enzyme.
+    /// This pepXML's enzyme, each specificity once; empty for a nonspecific digestion. Read from
+    /// MSFragger's `search_enzyme_cut_<k>`, `search_enzyme_nocut_<k>` and `search_enzyme_sense_<k>`
+    /// parameters (`k` 1 and 2) in `<search_summary>`, which the digestion is nonspecific under when
+    /// `num_enzyme_termini` is 0. A pepXML without them is read from its `<sample_enzyme>`, which is
+    /// nonspecific under `fidelity="nonspecific"`. PeptideProphet can rewrite `<sample_enzyme>`
+    /// (FragPipe gives it `--enzyme nonspecific` for a custom enzyme, MSFragger names a two-enzyme
+    /// search `nonspecific`), so the parameters come first. A specificity that cuts nowhere or
+    /// everywhere is left out ([`Specificity::new`]). Not merged by [`merge_index`]: each file's
+    /// PSMs are judged by their own file's enzyme.
     pub enzyme: Vec<Specificity>,
 }
 
-/// The 20 standard amino acids. A `<specificity>` that cuts at all of them cuts anywhere.
-const STANDARD_AAS: &str = "ACDEFGHIKLMNPQRSTVWY";
+/// The MSFragger `<search_summary>` parameters that give its enzyme.
+const ENZYME_PARAMETERS: [&str; 7] = [
+    "search_enzyme_cut_1",
+    "search_enzyme_nocut_1",
+    "search_enzyme_sense_1",
+    "search_enzyme_cut_2",
+    "search_enzyme_nocut_2",
+    "search_enzyme_sense_2",
+    "num_enzyme_termini",
+];
 
-/// Whether a `<sample_enzyme>` cuts anywhere, so no end of a peptide says the enzyme cut there:
-/// `fidelity="nonspecific"`, or a `<specificity>` that cuts at every standard residue.
-fn is_nonspecific(fidelity: Option<&str>, cut: &[char]) -> bool {
-    fidelity.is_some_and(|f| f.eq_ignore_ascii_case("nonspecific")) || STANDARD_AAS.chars().all(|aa| cut.contains(&aa))
-}
-
-/// One `<specificity>` of a search's `<sample_enzyme>`: the residues it cuts at (`cut`), the
-/// residues that stop it (`no_cut`: after the cut residue for sense C, before it for sense N), and
-/// whether it cuts after its residue (`sense="C"`, trypsin) or before it (`sense="N"`, Asp-N).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Specificity {
-    pub cut: Vec<char>,
-    pub no_cut: Vec<char>,
-    pub c_term: bool,
-}
-
-impl Specificity {
-    /// Whether this specificity cleaves between `pre` and `post`.
-    fn cleaves(&self, pre: char, post: char) -> bool {
-        if self.c_term {
-            self.cut.contains(&pre) && !self.no_cut.contains(&post)
-        } else {
-            self.cut.contains(&post) && !self.no_cut.contains(&pre)
+/// The enzyme of one `<search_summary>`'s MSFragger parameters (`params`, by name), or `None` when
+/// it has no `search_enzyme_cut_1`, so the pepXML is not MSFragger's. Empty under
+/// `num_enzyme_termini` 0 (a nonspecific digestion).
+fn enzyme_of_parameters(params: &HashMap<&str, String>) -> Option<Vec<Specificity>> {
+    params.get("search_enzyme_cut_1")?;
+    if params.get("num_enzyme_termini").is_some_and(|v| atoi(v) == 0) {
+        return Some(Vec::new());
+    }
+    let get = |name: String| params.get(name.as_str()).map(String::as_str).unwrap_or("");
+    let mut out: Vec<Specificity> = Vec::new();
+    for k in 1..=2 {
+        let sense = get(format!("search_enzyme_sense_{k}"));
+        if let Some(s) = Specificity::new(get(format!("search_enzyme_cut_{k}")), get(format!("search_enzyme_nocut_{k}")), sense) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
         }
     }
-}
-
-/// Whether a peptide ending in `last` was made by the enzyme cutting after that residue in every
-/// protein it maps to: `next` holds the residue after the peptide in each (`peptide_next_aa`, `-` at
-/// a protein's C-terminus, `None` where the pepXML does not give it). True when every `next` is a
-/// residue that a sense-C specificity cleaves before, after `last`, and that no sense-N specificity
-/// cleaves before (it could have made the end whatever `last` carries). False at a protein's
-/// C-terminus (nothing was cut), before a no-cut residue, with any `next` unknown, and under an
-/// enzyme that cuts after nothing.
-pub fn cut_after_end(enzyme: &[Specificity], last: char, next: &[Option<char>]) -> bool {
-    !next.is_empty()
-        && next.iter().all(|&post| {
-            post.is_some_and(|post| {
-                post != '-'
-                    && enzyme.iter().any(|s| s.c_term && s.cleaves(last, post))
-                    && !enzyme.iter().any(|s| !s.c_term && s.cleaves(last, post))
-            })
-        })
+    Some(out)
 }
 
 /// C-locale `atof` equivalent: parse a leading numeric prefix, ignoring trailing junk.
@@ -222,8 +213,12 @@ pub fn parse_index_from_content(content: &str) -> Result<InputIndex> {
     let mut spectrum_name = String::new();
     let mut spec_prob = -1.0_f64;
     let mut in_query = false;
-    // The current `<sample_enzyme>`'s `fidelity`, for its `<specificity>`s.
+    // The current `<sample_enzyme>`'s `fidelity`, for its `<specificity>`s, and their enzyme.
     let mut fidelity: Option<String> = None;
+    let mut sample_enzyme: Vec<Specificity> = Vec::new();
+    // The current `<search_summary>`'s enzyme parameters, and the enzyme of every one that had them.
+    let mut params: HashMap<&str, String> = HashMap::new();
+    let mut param_enzyme: Option<Vec<Specificity>> = None;
 
     let mut err: Option<PtmProphetRsError> = None;
 
@@ -314,15 +309,32 @@ pub fn parse_index_from_content(content: &str) -> Result<InputIndex> {
                 fidelity = tag.get("fidelity").map(str::to_string);
             }
             "specificity" if tag.start => {
-                let letters = |a: &str| tag.get(a).unwrap_or("").chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).collect::<Vec<char>>();
-                let s = Specificity {
-                    cut: letters("cut"),
-                    no_cut: letters("no_cut"),
-                    c_term: !tag.get("sense").unwrap_or("C").eq_ignore_ascii_case("N"),
-                };
-                if !s.cut.is_empty() && !is_nonspecific(fidelity.as_deref(), &s.cut) && !idx.enzyme.contains(&s) {
-                    idx.enzyme.push(s);
+                let nonspecific = fidelity.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("nonspecific"));
+                let s = Specificity::new(tag.get("cut").unwrap_or(""), tag.get("no_cut").unwrap_or(""), tag.get("sense").unwrap_or("C"));
+                if let Some(s) = s.filter(|s| !nonspecific && !sample_enzyme.contains(s)) {
+                    sample_enzyme.push(s);
                 }
+            }
+            "search_summary" if tag.start => {
+                params.clear();
+            }
+            "parameter" if tag.start => {
+                if let (Some(name), Some(value)) = (tag.get("name"), tag.get("value")) {
+                    if let Some(&name) = ENZYME_PARAMETERS.iter().find(|&&p| p == name) {
+                        params.insert(name, value.to_string());
+                    }
+                }
+            }
+            "search_summary" if tag.end && !tag.start => {
+                if let Some(enzyme) = enzyme_of_parameters(&params) {
+                    let all = param_enzyme.get_or_insert_with(Vec::new);
+                    for s in enzyme {
+                        if !all.contains(&s) {
+                            all.push(s);
+                        }
+                    }
+                }
+                params.clear();
             }
             _ => {}
         }
@@ -331,6 +343,7 @@ pub fn parse_index_from_content(content: &str) -> Result<InputIndex> {
     if let Some(e) = err {
         return Err(e);
     }
+    idx.enzyme = param_enzyme.unwrap_or(sample_enzyme);
     Ok(idx)
 }
 
@@ -353,6 +366,37 @@ mod tests {
         );
         let idx = parse_index_from_content(xml).unwrap();
         assert_eq!(idx.enzyme, vec![spec("KR", "", true), spec("KR", "P", true)]);
+    }
+
+    /// One MSFragger `<search_summary>` with these enzyme parameters.
+    fn msfragger(params: &[(&str, &str)]) -> String {
+        let mut s = String::from("<msms_run_summary><sample_enzyme name=\"nonspecific\">\n<specificity cut=\"ACDEFGHIKLMNPQRSTVWY\" no_cut=\"\" sense=\"C\"/>\n</sample_enzyme>\n<search_summary base_name=\"x\">\n");
+        for (name, value) in params {
+            s.push_str(&format!("<parameter name=\"{name}\" value=\"{value}\"/>\n"));
+        }
+        s.push_str("</search_summary>\n</msms_run_summary>\n");
+        s
+    }
+
+    /// MSFragger's parameters give the enzyme ahead of a `<sample_enzyme>` PeptideProphet may have
+    /// rewritten: both enzymes of a two-enzyme search, and none under `num_enzyme_termini` 0.
+    #[test]
+    fn the_enzyme_is_read_from_msfragger_parameters_first() {
+        let enzyme = |params: &[(&str, &str)]| parse_index_from_content(&msfragger(params)).unwrap().enzyme;
+        let trypsin = [("search_enzyme_cut_1", "KR"), ("search_enzyme_nocut_1", "P"), ("search_enzyme_sense_1", "C"), ("num_enzyme_termini", "2")];
+        assert_eq!(enzyme(&trypsin), vec![spec("KR", "P", true)], "the <sample_enzyme> says nonspecific");
+        // Semispecific keeps the enzyme; nonspecific cleavage drops it, whatever the enzyme.
+        assert_eq!(enzyme(&[("num_enzyme_termini", "1"), ("search_enzyme_cut_1", "KR"), ("search_enzyme_sense_1", "C")]), vec![spec("KR", "", true)]);
+        assert!(enzyme(&[("search_enzyme_cut_1", "KR"), ("search_enzyme_sense_1", "C"), ("num_enzyme_termini", "0")]).is_empty());
+        // Trypsin with Asp-N, and MSFragger's nonspecific and nocleavage enzymes.
+        let two = [("search_enzyme_cut_1", "KR"), ("search_enzyme_sense_1", "C"), ("search_enzyme_cut_2", "D"), ("search_enzyme_nocut_2", ""), ("search_enzyme_sense_2", "N"), ("num_enzyme_termini", "2")];
+        assert_eq!(enzyme(&two), vec![spec("KR", "", true), spec("D", "", false)]);
+        assert!(enzyme(&[("search_enzyme_cut_1", "@"), ("search_enzyme_sense_1", "C"), ("num_enzyme_termini", "2")]).is_empty());
+        assert!(enzyme(&[("search_enzyme_cut_1", ""), ("search_enzyme_sense_1", "C")]).is_empty());
+        // No search_enzyme_cut_1: not MSFragger's, so the <sample_enzyme> (here nonspecific) decides.
+        assert!(enzyme(&[("num_enzyme_termini", "2")]).is_empty());
+        let xml = "<sample_enzyme name=\"lysc\">\n<specificity cut=\"K\" no_cut=\"\" sense=\"C\"/>\n</sample_enzyme>\n<search_summary>\n<parameter name=\"x\" value=\"1\"/>\n</search_summary>\n";
+        assert_eq!(parse_index_from_content(xml).unwrap().enzyme, vec![spec("K", "", true)]);
     }
 
     /// A nonspecific `<sample_enzyme>` (by its `fidelity`, or a `cut` of every residue) gives no
@@ -380,30 +424,6 @@ mod tests {
         let mut merged = file("K");
         merge_index(&mut merged, file("KR")).unwrap();
         assert_eq!(merged.enzyme, vec![spec("K", "", true)], "the first file's own, not K plus KR");
-    }
-
-    #[test]
-    fn a_cut_after_end_is_one_only_a_cut_after_the_last_residue_made() {
-        let next = |aas: &str| aas.chars().map(Some).collect::<Vec<_>>();
-        let strict = [spec("KR", "", true)];
-        // Cut after K or R, in every protein the peptide maps to.
-        assert!(cut_after_end(&strict, 'K', &next("A")));
-        assert!(cut_after_end(&strict, 'R', &next("GP")));
-        // A protein's C-terminus in any of them, no next residue given, a last residue not cut after.
-        assert!(!cut_after_end(&strict, 'K', &next("A-")));
-        assert!(!cut_after_end(&strict, 'K', &[]));
-        assert!(!cut_after_end(&strict, 'S', &next("A")));
-        // A protein whose next residue is unknown: the end may not be a cut.
-        assert!(!cut_after_end(&strict, 'K', &[Some('A'), None]));
-        assert!(!cut_after_end(&strict, 'K', &[None]));
-        // Trypsin that does not cut before P; an enzyme that cuts before its residue; none at all.
-        let trypsin = [spec("KR", "P", true)];
-        assert!(!cut_after_end(&trypsin, 'K', &next("P")) && cut_after_end(&trypsin, 'K', &next("A")));
-        assert!(!cut_after_end(&[spec("K", "", false)], 'K', &next("K")));
-        assert!(!cut_after_end(&[], 'K', &next("A")));
-        // Trypsin with Asp-N: before a D either could have made the end.
-        let two = [spec("KR", "", true), spec("D", "", false)];
-        assert!(!cut_after_end(&two, 'K', &next("D")) && cut_after_end(&two, 'K', &next("E")));
     }
 
     #[test]
@@ -500,9 +520,7 @@ mod tests {
             mod_prec: 0,
             min_o: 0,
             max_frag_z: 0,
-            skip_ions: Vec::new(),
-            blocks_cleavage: Vec::new(),
-            blocks_cleavage_hard: false,
+            cleavage_site: crate::config::CleavageSite::Hard,
             threads: None,
             nostack: true,
             static_tol: true,

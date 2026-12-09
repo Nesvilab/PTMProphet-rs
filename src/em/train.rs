@@ -110,7 +110,7 @@ mod tests {
         Config {
             mods: Vec::new(), mod_string: String::new(), opt_string: String::new(),
             frag_tol: 10.0, em: 1, min_prob: 0.5,
-            mod_prec: 0, min_o: 0, max_frag_z: 0, skip_ions: Vec::new(), blocks_cleavage: Vec::new(), blocks_cleavage_hard: false, threads: None, nostack: true,
+            mod_prec: 0, min_o: 0, max_frag_z: 0, cleavage_site: crate::config::CleavageSite::Hard, threads: None, nostack: true,
             static_tol: true,
             nions: vec![IonKind::B], cions: vec![IonKind::Y],
             inputs: Vec::new(), in_file: PathBuf::new(), out_file: PathBuf::new(),

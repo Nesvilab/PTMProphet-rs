@@ -37,6 +37,9 @@ pub struct PsmRecord {
     /// hit and of its `<alternative_protein>`s), `-` at a protein's C-terminus, `None` for a protein
     /// whose `peptide_next_aa` is not given.
     pub next_aa: Vec<Option<char>>,
+    /// The residue before the peptide in each protein it maps to (`peptide_prev_aa`), as
+    /// [`PsmRecord::next_aa`] holds the one after it.
+    pub prev_aa: Vec<Option<char>>,
 }
 
 impl PsmRecord {
@@ -79,13 +82,16 @@ pub fn for_each_psm(content: &str, mut f: impl FnMut(&PsmRecord)) {
                     cur.calc_neut_mass = tag.get("calc_neutral_pep_mass").map(atof).unwrap_or(0.0);
                     cur.pep_mods.clear();
                     cur.next_aa.clear();
-                    cur.next_aa.push(next_aa(tag));
+                    cur.next_aa.push(flanking_aa(tag, "peptide_next_aa"));
+                    cur.prev_aa.clear();
+                    cur.prev_aa.push(flanking_aa(tag, "peptide_prev_aa"));
                 } else {
                     sh_go = false;
                 }
             }
             "alternative_protein" if tag.start && sh_go => {
-                cur.next_aa.push(next_aa(tag));
+                cur.next_aa.push(flanking_aa(tag, "peptide_next_aa"));
+                cur.prev_aa.push(flanking_aa(tag, "peptide_prev_aa"));
             }
             "modification_info" if tag.start && sh_go => {
                 in_mod = true;
@@ -117,9 +123,10 @@ pub fn for_each_psm(content: &str, mut f: impl FnMut(&PsmRecord)) {
     });
 }
 
-/// A `<search_hit>`'s or `<alternative_protein>`'s `peptide_next_aa`, upper case; `None` if absent.
-fn next_aa(tag: &Tag) -> Option<char> {
-    tag.get("peptide_next_aa").and_then(|s| s.chars().next()).map(|c| c.to_ascii_uppercase())
+/// A `<search_hit>`'s or `<alternative_protein>`'s `peptide_next_aa` or `peptide_prev_aa`
+/// (`attribute`), upper case; `None` if absent.
+fn flanking_aa(tag: &Tag, attribute: &str) -> Option<char> {
+    tag.get(attribute).and_then(|s| s.chars().next()).map(|c| c.to_ascii_uppercase())
 }
 
 /// Decode the five predefined XML entities in an attribute value, as the mzML reader does for the
@@ -142,22 +149,26 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn next_residues_come_from_the_hit_and_its_alternative_proteins() {
+    fn flanking_residues_come_from_the_hit_and_its_alternative_proteins() {
         let xml = concat!(
             "<spectrum_query spectrum=\"a.7.7.2\" start_scan=\"7\" assumed_charge=\"2\">\n",
-            "<search_hit hit_rank=\"1\" peptide=\"PEPKATK\" peptide_next_aa=\"A\" calc_neutral_pep_mass=\"600.0\">\n",
-            "<alternative_protein protein=\"p2\" peptide_next_aa=\"-\"/>\n",
+            "<search_hit hit_rank=\"1\" peptide=\"PEPKATK\" peptide_next_aa=\"A\" peptide_prev_aa=\"r\" calc_neutral_pep_mass=\"600.0\">\n",
+            "<alternative_protein protein=\"p2\" peptide_next_aa=\"-\" peptide_prev_aa=\"-\"/>\n",
             "<alternative_protein protein=\"p3\"></alternative_protein>\n",
             "<modification_info><mod_aminoacid_mass position=\"4\" mass=\"550.257\"/></modification_info>\n",
             "</search_hit>\n",
-            "<search_hit hit_rank=\"2\" peptide=\"PEPKATR\" peptide_next_aa=\"G\" calc_neutral_pep_mass=\"600.0\">\n",
-            "<alternative_protein protein=\"p4\" peptide_next_aa=\"L\"/>\n",
+            "<search_hit hit_rank=\"2\" peptide=\"PEPKATR\" peptide_next_aa=\"G\" peptide_prev_aa=\"K\" calc_neutral_pep_mass=\"600.0\">\n",
+            "<alternative_protein protein=\"p4\" peptide_next_aa=\"L\" peptide_prev_aa=\"K\"/>\n",
             "</search_hit>\n</spectrum_query>\n",
         );
         let mut got = Vec::new();
-        for_each_psm(xml, |p| got.push(p.next_aa.clone()));
-        // p3 gives no next residue: unknown, once (its end tag adds nothing).
-        assert_eq!(got, vec![vec![Some('A'), Some('-'), None]], "the rank-1 hit's proteins only");
+        for_each_psm(xml, |p| got.push((p.prev_aa.clone(), p.next_aa.clone())));
+        // p3 gives no flanking residue: unknown, once (its end tag adds nothing).
+        assert_eq!(
+            got,
+            vec![(vec![Some('R'), Some('-'), None], vec![Some('A'), Some('-'), None])],
+            "the rank-1 hit's proteins only"
+        );
     }
 
     #[test]
