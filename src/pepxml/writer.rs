@@ -492,7 +492,7 @@ fn fmt_g8(x: f64) -> String {
     crate::fmt::fmt_g(x, 8)
 }
 
-/// [`mean_best_prob`], except for a type soft `--cleavage-site` holds a residue of, where the
+/// [`mean_best_prob`], except for a type soft `--cleavage-block` holds a residue of, where the
 /// written sites need not be the most probable: there the mean of the written sites'
 /// probabilities.
 fn written_mean_best_prob(mpx: &Mpx, t: usize, tr: &crate::mpx::TypeResult) -> f64 {
@@ -631,7 +631,7 @@ mod tests {
             mod_prec: 0,
             min_o: 0,
             max_frag_z: 0,
-            cleavage_site: crate::config::CleavageSite::Hard,
+            cleavage_block: crate::config::CleavageBlock::Hard,
             threads: None,
             nostack: true,
             static_tol: true,

@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::config::{CleavageSite, Config, InputSpec};
+use crate::config::{CleavageBlock, Config, InputSpec};
 use crate::digestion::{CutEnds, Specificity};
 use crate::em::kdmodel::KdModel;
 use crate::em::train::EmEvidence;
@@ -54,7 +54,7 @@ struct WorkItem<'a> {
     processed: bool,
     /// The ends of the peptide the enzyme cut at one of its residues.
     cut_ends: CutEnds,
-    /// What `--cleavage-site` did to this PSM; `None` where it did nothing.
+    /// What `--cleavage-block` did to this PSM; `None` where it did nothing.
     cut_site: Option<CutSiteAction>,
 }
 
@@ -166,7 +166,7 @@ pub fn run(config: &Config) -> Result<()> {
         });
     }
     timer.mark_n("per-file EM train + build (PASS B+C)", n_files);
-    cut_sites.log(config.cleavage_site);
+    cut_sites.log(config.cleavage_block);
 
     // Free the per-file match state before the write fan-out (the blocks are self-contained Strings).
     drop(files);
@@ -305,7 +305,7 @@ fn collect_eligible_psms(config: &Config, index: &InputIndex, content: &str) -> 
 /// parallel across the file's PSMs. Each PSM is moved out of `psms` via `mem::take` (no clone); the
 /// returned items preserve input order (load-bearing for the in-order EM harvest and ROC tables).
 /// `enzyme` is the PSMs' own file's: it gives each PSM's cut ends, at which the length-1 ions are
-/// not matched and `--cleavage-site` acts ([`Mpx::apply_cleavage_site`]).
+/// not matched and `--cleavage-block` acts ([`Mpx::apply_cleavage_block`]).
 fn build_work_items<'a>(
     config: &'a Config,
     index: &InputIndex,
@@ -325,7 +325,7 @@ fn build_work_items<'a>(
         );
         let cut_ends = crate::digestion::cut_ends(enzyme, &psm.pep_seq, &psm.prev_aa, &psm.next_aa);
         mpx.set_cut_ends(cut_ends);
-        let cut_site = mpx.apply_cleavage_site(config.cleavage_site);
+        let cut_site = mpx.apply_cleavage_block(config.cleavage_block);
         mpx.has_work().then_some(WorkItem { psm, mpx, processed: false, cut_ends, cut_site })
     })
     .into_iter()
@@ -335,7 +335,7 @@ fn build_work_items<'a>(
 
 /// What the cut ends did over the run, counted over the PSMs whose spectrum was found (the others
 /// are written without localization): the PSMs with a cut end at each side, whose length-1 ions of
-/// that side were not matched; the PSMs `--cleavage-site` acted on (hard: a cut residue left the
+/// that side were not matched; the PSMs `--cleavage-block` acted on (hard: a cut residue left the
 /// candidate sites; soft: it is written as a site only at `SOFT_CUT_SITE_MIN_PROB` or more, or left
 /// out where a candidate site is next to it), those of them the search had placed a blocking
 /// modification on, and (soft) those left out for an adjacent site, those written at the cut residue
@@ -376,24 +376,24 @@ impl CutSiteCounts {
     }
 
     /// Log the counts: a heading line, then one indented line per count.
-    fn log(&self, mode: CleavageSite) {
+    fn log(&self, mode: CleavageBlock) {
         log::info!("Cut ends: {} PSMs ended at a residue the enzyme cut at", self.c_ends + self.n_ends);
         log::info!("  {} PSMs at the C-terminal end, matched without y1, z1 and x1", self.c_ends);
         log::info!("  {} PSMs at the N-terminal end, matched without b1 and c1", self.n_ends);
         let min_prob = crate::mpx::SOFT_CUT_SITE_MIN_PROB;
         match mode {
-            CleavageSite::Off => return,
-            CleavageSite::Hard => log::info!(
-                "Cleavage sites (--cleavage-site hard): {} PSMs had a residue the enzyme cut at left out as the site of a modification that blocks the enzyme",
+            CleavageBlock::Off => return,
+            CleavageBlock::Hard => log::info!(
+                "Cleavage sites (--cleavage-block hard): {} PSMs had a residue the enzyme cut at left out as the site of a modification that blocks the enzyme",
                 self.acted_on
             ),
-            CleavageSite::Soft => log::info!(
-                "Cleavage sites (--cleavage-site soft): {} PSMs had a residue the enzyme cut at limited as the site of a modification that blocks the enzyme",
+            CleavageBlock::Soft => log::info!(
+                "Cleavage sites (--cleavage-block soft): {} PSMs had a residue the enzyme cut at limited as the site of a modification that blocks the enzyme",
                 self.acted_on
             ),
         }
         log::info!("  {} PSMs of them had the modification there in the search", self.searched_there);
-        if mode == CleavageSite::Soft {
+        if mode == CleavageBlock::Soft {
             log::info!("  {} PSMs had it left out as a site, for a candidate site next to it", self.adjacent);
             log::info!("  {} PSMs had it written as the site, at probability {min_prob} or more", self.written_there);
             log::info!("  {} PSMs had it passed over for another site, below probability {min_prob}", self.passed_over);
@@ -556,7 +556,7 @@ mod tests {
             mod_string: "M:15.9949,STY:79.96633".into(),
             opt_string: String::new(),
             frag_tol: 10.0, em: 1, min_prob: 0.5,
-            mod_prec: 0, min_o: 0, max_frag_z: 0, cleavage_site: CleavageSite::Hard, threads: None, nostack: true,
+            mod_prec: 0, min_o: 0, max_frag_z: 0, cleavage_block: CleavageBlock::Hard, threads: None, nostack: true,
             static_tol: true,
             nions: vec![IonKind::B], cions: vec![IonKind::Y],
             inputs: vec![InputSpec { pep_xml: pep_xml.clone(), mzml, out: PathBuf::new() }],

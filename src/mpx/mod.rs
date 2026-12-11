@@ -24,7 +24,7 @@ pub mod combinatorics;
 
 use std::collections::BTreeMap;
 
-use crate::config::{CleavageSite, Config};
+use crate::config::{CleavageBlock, Config};
 use crate::digestion::{self, CutEnds};
 use crate::em::kdmodel::KdModel;
 use crate::em::train::EmEvidence;
@@ -66,7 +66,7 @@ pub struct TypeResult {
     pub input_sites: Vec<usize>,
 }
 
-/// What `--cleavage-site` did to one PSM ([`Mpx::apply_cleavage_site`]).
+/// What `--cleavage-block` did to one PSM ([`Mpx::apply_cleavage_block`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CutSiteAction {
     /// The search had placed a blocking modification on a residue the rule acted on.
@@ -126,12 +126,12 @@ pub struct Mpx<'a> {
     nions: Vec<IonKind>,
     /// C-terminal series to generate (`--c-ions`, x/y/z), in user-specified order.
     cions: Vec<IonKind>,
-    /// Soft `--cleavage-site` ([`Mpx::apply_cleavage_site`]), per type: the candidate residues the
+    /// Soft `--cleavage-block` ([`Mpx::apply_cleavage_block`]), per type: the candidate residues the
     /// enzyme cut at, written as the type's site only at [`SOFT_CUT_SITE_MIN_PROB`] or more.
     soft_cut: Vec<Vec<usize>>,
 }
 
-/// Soft `--cleavage-site`: the probability at which the residue the enzyme cut at is written as the
+/// Soft `--cleavage-block`: the probability at which the residue the enzyme cut at is written as the
 /// site (labelled after the digestion, or cut after the labelled residue). Below it the most
 /// probable other site is written, at its own probability.
 pub const SOFT_CUT_SITE_MIN_PROB: f64 = 0.9;
@@ -245,7 +245,7 @@ impl<'a> Mpx<'a> {
 
     /// Record the ends of the peptide the enzyme cut at one of its residues
     /// ([`digestion::cut_ends`]): at such an end the length-1 ions of that side (y1, z1 and x1, or b1
-    /// and c1) are not matched, and [`Mpx::apply_cleavage_site`] judges the residue there. Call
+    /// and c1) are not matched, and [`Mpx::apply_cleavage_block`] judges the residue there. Call
     /// before both, and before [`Mpx::process`].
     pub fn set_cut_ends(&mut self, ends: CutEnds) {
         self.cut_ends = ends;
@@ -270,7 +270,7 @@ impl<'a> Mpx<'a> {
         out
     }
 
-    /// The (type, residue) pairs `--cleavage-site` acts on: a residue the enzyme cut at, among the
+    /// The (type, residue) pairs `--cleavage-block` acts on: a residue the enzyme cut at, among the
     /// candidate sites of a type present on the PSM whose modification blocks the enzyme there
     /// ([`digestion::keeps_cleavage`], with the residue's other modifications, as the input gives
     /// them), and only while every mod on the PSM still has a place once the residue leaves that
@@ -335,7 +335,7 @@ impl<'a> Mpx<'a> {
         (0..slots.len()).all(|slot| assign(slot, &slots, &mut holder, &mut vec![false; self.residues.len()]))
     }
 
-    /// `--cleavage-site`: how a modification that blocks the enzyme is placed on a residue the enzyme
+    /// `--cleavage-block`: how a modification that blocks the enzyme is placed on a residue the enzyme
     /// cut at, for each (type, residue) the rule acts on ([`Mpx::blocked_cut_sites`]):
     /// * `hard`: the residue leaves the type's candidate sites, so the other sites share its
     ///   probability.
@@ -352,8 +352,8 @@ impl<'a> Mpx<'a> {
     ///
     /// Call after [`Mpx::set_cut_ends`] and before [`Mpx::process`]. What the rule did, or `None`
     /// where it did nothing.
-    pub fn apply_cleavage_site(&mut self, mode: CleavageSite) -> Option<CutSiteAction> {
-        if mode == CleavageSite::Off {
+    pub fn apply_cleavage_block(&mut self, mode: CleavageBlock) -> Option<CutSiteAction> {
+        if mode == CleavageBlock::Off {
             return None;
         }
         let acted = self.blocked_cut_sites();
@@ -367,8 +367,8 @@ impl<'a> Mpx<'a> {
         for &(t, r) in &acted {
             let next_to = neighbours.iter().find(|&&(c, _)| c == r).and_then(|&(_, n)| n);
             let beside = next_to.is_some_and(|n| self.types[t].sites.contains(&n));
-            if mode == CleavageSite::Hard || beside {
-                adjacent |= mode == CleavageSite::Soft;
+            if mode == CleavageBlock::Hard || beside {
+                adjacent |= mode == CleavageBlock::Soft;
                 taken_out.push((t, r));
             } else {
                 self.soft_cut[t].push(r);
@@ -380,8 +380,8 @@ impl<'a> Mpx<'a> {
         Some(CutSiteAction { searched_there, adjacent })
     }
 
-    /// After [`Mpx::compute_probs`], for a type soft `--cleavage-site` holds a residue of
-    /// ([`Mpx::apply_cleavage_site`]): the probabilities of the sites written for it
+    /// After [`Mpx::compute_probs`], for a type soft `--cleavage-block` holds a residue of
+    /// ([`Mpx::apply_cleavage_block`]): the probabilities of the sites written for it
     /// ([`Mpx::localized_positions`]). `None` for any other type.
     pub fn soft_cut_written_probs(&self, t: usize) -> Option<Vec<f64>> {
         if self.soft_cut[t].is_empty() {
@@ -391,7 +391,7 @@ impl<'a> Mpx<'a> {
         Some(self.localized_positions()[t].iter().filter_map(|p| scores.get(p).map(|s| s.prob)).collect())
     }
 
-    /// After [`Mpx::compute_probs`], under soft `--cleavage-site`: whether a residue the enzyme cut
+    /// After [`Mpx::compute_probs`], under soft `--cleavage-block`: whether a residue the enzyme cut
     /// at is written as a site of a type the rule holds it for (at [`SOFT_CUT_SITE_MIN_PROB`] or
     /// more), and whether the rule passed one over for another site (the probabilities alone would
     /// have placed a mod there).
@@ -513,7 +513,7 @@ impl<'a> Mpx<'a> {
 
     /// The localized residue positions per type after [`Mpx::compute_probs`]: the top-`nmods`
     /// candidate sites by probability, `--no-stack` ⇒ at most one mod per residue across types.
-    /// Under soft `--cleavage-site` ([`Mpx::apply_cleavage_site`]) a residue the enzyme cut at is
+    /// Under soft `--cleavage-block` ([`Mpx::apply_cleavage_block`]) a residue the enzyme cut at is
     /// taken only at [`SOFT_CUT_SITE_MIN_PROB`] or more, unless no other place is left for a mod;
     /// and where passing it over would leave a mod of any type unplaced (`--no-stack`: another type
     /// took the site it went to), the positions are those without the rule.
@@ -531,7 +531,7 @@ impl<'a> Mpx<'a> {
         }
     }
 
-    /// [`Mpx::localized_positions`], with the soft `--cleavage-site` rule applied or not.
+    /// [`Mpx::localized_positions`], with the soft `--cleavage-block` rule applied or not.
     fn positions(&self, soft_rule: bool) -> Vec<Vec<usize>> {
         let mut taken: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut out = Vec::with_capacity(self.types.len());
@@ -1120,7 +1120,7 @@ mod tests {
             mod_prec: 0,
             min_o: 0,
             max_frag_z: 0,
-            cleavage_site: CleavageSite::Hard,
+            cleavage_block: CleavageBlock::Hard,
             threads: None,
             nostack: true,
             static_tol: true,
@@ -1199,7 +1199,7 @@ mod tests {
         assert!(y6 > k1, "a cut N-terminal end leaves b1 out: y2 places the probe on Y6 (K1 {k1}, Y6 {y6})");
     }
 
-    /// Hard `--cleavage-site`: the cut residue leaves a type's candidate sites while the type still
+    /// Hard `--cleavage-block`: the cut residue leaves a type's candidate sites while the type still
     /// has a place for each of its mods; with one place left it is the call at probability 1,
     /// whatever y1 says. A cut residue that is the only place stays, and a PSM with no cut end, a
     /// type not present, or `off` is left alone.
@@ -1215,7 +1215,7 @@ mod tests {
         let action = |searched_there: bool| Some(CutSiteAction { searched_there, adjacent: false });
         // AYPEPEK labelled on K7: Y2 is left, and becomes the call.
         let mut m = cut(Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(7, 128.09496), 2, 0.0), C_CUT);
-        assert_eq!(m.apply_cleavage_site(CleavageSite::Hard), action(true));
+        assert_eq!(m.apply_cleavage_block(CleavageBlock::Hard), action(true));
         assert_eq!((m.types[1].sites.clone(), m.types[1].nmods), (vec![1], 1));
         assert!(m.types[0].sites.is_empty(), "the M type is not touched");
         let y1_heavy = 128.09496 + probe + masses::MASS_H2O + masses::PROTON_FRAG;
@@ -1224,18 +1224,18 @@ mod tests {
         m.compute_probs(&KdModel::new("PTMProphet_Oscore"));
         assert_eq!(m.localized_positions()[1], vec![1]);
         assert_eq!(m.types[1].scores[&1].prob, 1.0);
-        assert_eq!(m.apply_cleavage_site(CleavageSite::Hard), None, "nothing more to take");
+        assert_eq!(m.apply_cleavage_block(CleavageBlock::Hard), None, "nothing more to take");
         // Labelled on Y2 by the search: K7 goes all the same.
         let mut y2 = cut(Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(2, 163.06333), 2, 0.0), C_CUT);
-        assert_eq!(y2.apply_cleavage_site(CleavageSite::Hard), action(false));
+        assert_eq!(y2.apply_cleavage_block(CleavageBlock::Hard), action(false));
         // PEPAAGK: the C-terminal K is the only place, and stays.
         let mut only = cut(Mpx::build(&cfg(), &mt, &tb, "PEPAAGK", &label(7, 128.09496), 2, 0.0), C_CUT);
-        assert!(only.apply_cleavage_site(CleavageSite::Hard).is_none() && only.types[1].sites == [6]);
+        assert!(only.apply_cleavage_block(CleavageBlock::Hard).is_none() && only.types[1].sites == [6]);
         // No cut end (a protein's C-terminal peptide, a nonspecific digestion), and `off`.
         let mut uncut = Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(7, 128.09496), 2, 0.0);
-        assert!(uncut.apply_cleavage_site(CleavageSite::Hard).is_none() && uncut.types[1].sites == [1, 6]);
+        assert!(uncut.apply_cleavage_block(CleavageBlock::Hard).is_none() && uncut.types[1].sites == [1, 6]);
         let mut off = cut(Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(7, 128.09496), 2, 0.0), C_CUT);
-        assert!(off.apply_cleavage_site(CleavageSite::Off).is_none() && off.types[1].sites == [1, 6]);
+        assert!(off.apply_cleavage_block(CleavageBlock::Off).is_none() && off.types[1].sites == [1, 6]);
     }
 
     /// A label the enzyme still cuts after (TMT, Lys8) stays a candidate at the cut residue; one
@@ -1251,10 +1251,10 @@ mod tests {
         ];
         let on_k2 = |shift: f64| -> BTreeMap<usize, f64> { [(2, k + shift)].into_iter().collect() };
         let mut tmt = cut(Mpx::build(&cfg(), &mt, &tb, "AKPEPEK", &on_k2(229.16293), 2, 0.0), C_CUT);
-        assert_eq!(tmt.apply_cleavage_site(CleavageSite::Hard), None);
+        assert_eq!(tmt.apply_cleavage_block(CleavageBlock::Hard), None);
         assert_eq!(tmt.types[0].sites, vec![1, 6]);
         let mut acetyl = cut(Mpx::build(&cfg(), &mt, &tb, "AKPEPEK", &on_k2(42.01056), 2, 0.0), C_CUT);
-        assert!(acetyl.apply_cleavage_site(CleavageSite::Hard).is_some());
+        assert!(acetyl.apply_cleavage_block(CleavageBlock::Hard).is_some());
         assert_eq!(acetyl.types[1].sites, vec![1]);
 
         let mt = vec![
@@ -1264,10 +1264,10 @@ mod tests {
         let fixed_tmt_k7 = |shift: f64| -> BTreeMap<usize, f64> { [(2, k + shift), (7, k + 229.16293)].into_iter().collect() };
         let mut lys8 = cut(Mpx::build(&cfg(), &mt, &tb, "AKPEPEK", &fixed_tmt_k7(8.014199), 2, 0.0), C_CUT);
         assert!((lys8.base.mods[&6] - 229.16293).abs() < 1e-4, "K7's TMT is the input's, not a localized mod");
-        assert_eq!(lys8.apply_cleavage_site(CleavageSite::Hard), None);
+        assert_eq!(lys8.apply_cleavage_block(CleavageBlock::Hard), None);
         assert_eq!(lys8.types[0].sites, vec![1, 6]);
         let mut acetyl = cut(Mpx::build(&cfg(), &mt, &tb, "AKPEPEK", &fixed_tmt_k7(42.01056), 2, 0.0), C_CUT);
-        assert!(acetyl.apply_cleavage_site(CleavageSite::Hard).is_some());
+        assert!(acetyl.apply_cleavage_block(CleavageBlock::Hard).is_some());
         assert_eq!(acetyl.types[1].sites, vec![1]);
     }
 
@@ -1279,21 +1279,21 @@ mod tests {
         let tb = ModTables::default();
         let on_d1: BTreeMap<usize, f64> = [(1, 115.02694 + 14.01565)].into_iter().collect();
         let mut hard = cut(Mpx::build(&cfg(), &mt, &tb, "DAPEPAK", &on_d1, 2, 0.0), N_CUT);
-        assert_eq!(hard.apply_cleavage_site(CleavageSite::Hard), Some(CutSiteAction { searched_there: true, adjacent: false }));
+        assert_eq!(hard.apply_cleavage_block(CleavageBlock::Hard), Some(CutSiteAction { searched_there: true, adjacent: false }));
         assert_eq!(hard.types[0].sites, vec![3]);
         let mut soft = cut(Mpx::build(&cfg(), &mt, &tb, "DAPEPAK", &on_d1, 2, 0.0), N_CUT);
-        assert_eq!(soft.apply_cleavage_site(CleavageSite::Soft), Some(CutSiteAction { searched_there: true, adjacent: false }));
+        assert_eq!(soft.apply_cleavage_block(CleavageBlock::Soft), Some(CutSiteAction { searched_there: true, adjacent: false }));
         assert_eq!(soft.types[0].sites, vec![0, 3], "D1 stays a candidate, held to strong evidence");
         assert_eq!(soft.soft_cut, vec![vec![0]]);
         let mut beside = cut(Mpx::build(&cfg(), &mt, &tb, "DEPAPAK", &on_d1, 2, 0.0), N_CUT);
-        assert_eq!(beside.apply_cleavage_site(CleavageSite::Soft), Some(CutSiteAction { searched_there: true, adjacent: true }));
+        assert_eq!(beside.apply_cleavage_block(CleavageBlock::Soft), Some(CutSiteAction { searched_there: true, adjacent: true }));
         assert_eq!(beside.types[0].sites, vec![1], "E2 next to D1: taken out as under hard");
         // A cut after the last residue leaves the first alone.
         let mut c_only = cut(Mpx::build(&cfg(), &mt, &tb, "DAPEPAK", &on_d1, 2, 0.0), C_CUT);
-        assert!(c_only.apply_cleavage_site(CleavageSite::Hard).is_none() && c_only.types[0].sites == [0, 3]);
+        assert!(c_only.apply_cleavage_block(CleavageBlock::Hard).is_none() && c_only.types[0].sites == [0, 3]);
     }
 
-    /// Soft `--cleavage-site`: the cut residue stays a scored candidate, and nothing is
+    /// Soft `--cleavage-block`: the cut residue stays a scored candidate, and nothing is
     /// renormalized; it is written as the site only at `SOFT_CUT_SITE_MIN_PROB` or more, otherwise
     /// the best other site is written at its own probability. A cut residue that is the only place
     /// stays the call.
@@ -1313,7 +1313,7 @@ mod tests {
                 .collect();
         };
         let mut m = cut(Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(7, 128.09496), 2, 0.0), C_CUT);
-        assert_eq!(m.apply_cleavage_site(CleavageSite::Soft), Some(CutSiteAction { searched_there: true, adjacent: false }));
+        assert_eq!(m.apply_cleavage_block(CleavageBlock::Soft), Some(CutSiteAction { searched_there: true, adjacent: false }));
         assert_eq!(m.types[1].sites, vec![1, 6], "the cut residue stays a candidate");
         // K7 favoured but below 0.9: Y2 is written, at its own 0.4 (also with K7 at 0.8).
         with_probs(&mut m, 0.4, 0.6);
@@ -1337,12 +1337,12 @@ mod tests {
         assert_eq!(plain.soft_cut_written_probs(1), None);
         // PEPAAGK: the C-terminal K is the only place; not held, and written there.
         let mut only = cut(Mpx::build(&cfg(), &mt, &tb, "PEPAAGK", &label(7, 128.09496), 2, 0.0), C_CUT);
-        assert_eq!(only.apply_cleavage_site(CleavageSite::Soft), None);
+        assert_eq!(only.apply_cleavage_block(CleavageBlock::Soft), None);
         only.types[1].scores = [(6, SiteScore { prob: 1.0, ..Default::default() })].into_iter().collect();
         assert_eq!(only.localized_positions()[1], vec![6]);
     }
 
-    /// Soft `--cleavage-site` with a candidate site next to the cut residue: the cut residue is
+    /// Soft `--cleavage-block` with a candidate site next to the cut residue: the cut residue is
     /// taken out as hard does (with y1 left out, only b(L−1) tells the two apart), whatever residue
     /// the neighbour is; a site further in keeps the soft rule.
     #[test]
@@ -1357,24 +1357,24 @@ mod tests {
         let adjacent = Some(CutSiteAction { searched_there: true, adjacent: true });
         for (pep, left) in [("AYPEPKK", vec![1, 5]), ("AYPEPYK", vec![1, 5]), ("AYPEPSK", vec![1, 5]), ("PEPKK", vec![3])] {
             let mut m = cut(Mpx::build(&cfg(), &mt, &tb, pep, &label(pep.len(), 128.09496), 2, 0.0), C_CUT);
-            assert_eq!(m.apply_cleavage_site(CleavageSite::Soft), adjacent, "{pep}");
+            assert_eq!(m.apply_cleavage_block(CleavageBlock::Soft), adjacent, "{pep}");
             assert_eq!(m.types[1].sites, left, "{pep}");
             assert_eq!(m.soft_cut_written_probs(1), None, "{pep}: not soft");
         }
         // PEPKK left with K4 alone: the call, at probability 1.
         let mut kk = cut(Mpx::build(&cfg(), &mt, &tb, "PEPKK", &label(5, 128.09496), 2, 0.0), C_CUT);
-        kk.apply_cleavage_site(CleavageSite::Soft);
+        kk.apply_cleavage_block(CleavageBlock::Soft);
         let y1_heavy = 128.09496 + probe + masses::MASS_H2O + masses::PROTON_FRAG;
         kk.process(&Spectrum { scan: 1, ms_level: 2, precursor_mz: 0.0, precursor_charge: 2, mz: vec![y1_heavy], intensity: vec![1000.0] });
         kk.compute_probs(&KdModel::new("PTMProphet_Oscore"));
         assert_eq!((kk.localized_positions()[1].clone(), kk.types[1].scores[&3].prob), (vec![3], 1.0));
         // KYPEPAK: K1 and Y2 are two residues or more away from K7; soft.
         let mut apart = cut(Mpx::build(&cfg(), &mt, &tb, "KYPEPAK", &label(7, 128.09496), 2, 0.0), C_CUT);
-        assert_eq!(apart.apply_cleavage_site(CleavageSite::Soft), Some(CutSiteAction { searched_there: true, adjacent: false }));
+        assert_eq!(apart.apply_cleavage_block(CleavageBlock::Soft), Some(CutSiteAction { searched_there: true, adjacent: false }));
         assert_eq!(apart.types[1].sites, vec![0, 1, 6]);
     }
 
-    /// `--cleavage-site` under `--no-stack`: the cut residue stays where taking it out would leave a
+    /// `--cleavage-block` under `--no-stack`: the cut residue stays where taking it out would leave a
     /// mod no residue of its own. AYPEPEK with phospho on Y2 and the probe on K7: without K7 the
     /// probe could only go on Y2, which the phospho holds, so K7 stays (both modes). AYPESEK leaves
     /// the probe S5, and K7 goes. With stacking allowed, Y2 is a place for both.
@@ -1391,22 +1391,22 @@ mod tests {
 
         let mut hard = build(&cfg(), "AYPEPEK");
         assert_eq!((hard.types[0].nmods, hard.types[1].nmods), (1, 1));
-        assert_eq!(hard.apply_cleavage_site(CleavageSite::Hard), None);
+        assert_eq!(hard.apply_cleavage_block(CleavageBlock::Hard), None);
         assert_eq!(hard.types[1].sites, vec![1, 6], "K7 stays: Y2 is the phospho's");
         let mut soft = build(&cfg(), "AYPEPEK");
-        assert_eq!(soft.apply_cleavage_site(CleavageSite::Soft), None);
+        assert_eq!(soft.apply_cleavage_block(CleavageBlock::Soft), None);
         assert_eq!(soft.types[1].sites, vec![1, 6]);
 
         let mut room = build(&cfg(), "AYPESEK");
-        assert!(room.apply_cleavage_site(CleavageSite::Hard).is_some());
+        assert!(room.apply_cleavage_block(CleavageBlock::Hard).is_some());
         assert_eq!(room.types[1].sites, vec![1, 4], "S5 is left for the probe");
 
         let mut stacked = build(&Config { nostack: false, ..cfg() }, "AYPEPEK");
-        assert!(stacked.apply_cleavage_site(CleavageSite::Hard).is_some());
+        assert!(stacked.apply_cleavage_block(CleavageBlock::Hard).is_some());
         assert_eq!(stacked.types[1].sites, vec![1]);
     }
 
-    /// Soft `--cleavage-site` never costs a mod its place when the sites are written. YSTK with the
+    /// Soft `--cleavage-block` never costs a mod its place when the sites are written. YSTK with the
     /// probe (KYS), an ST mod and a T mod, one each: the rule passes K4 over for S2, the ST mod then
     /// takes T3, and the T mod is left nothing. The positions without the rule are written instead.
     #[test]
@@ -1423,7 +1423,7 @@ mod tests {
         }
         assert_eq!(m.types.iter().map(|t| t.sites.clone()).collect::<Vec<_>>(), vec![vec![0, 1, 3], vec![1, 2], vec![2]]);
         // Y1, S2, T3 still place one mod each: the rule holds K4 for the probe.
-        assert_eq!(m.apply_cleavage_site(CleavageSite::Soft), Some(CutSiteAction { searched_there: false, adjacent: false }));
+        assert_eq!(m.apply_cleavage_block(CleavageBlock::Soft), Some(CutSiteAction { searched_there: false, adjacent: false }));
         let set = |m: &mut Mpx, t: usize, probs: &[(usize, f64)]| {
             m.types[t].scores = probs.iter().map(|&(p, prob)| (p, SiteScore { prob, ..Default::default() })).collect();
         };

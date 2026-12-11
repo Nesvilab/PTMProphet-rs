@@ -86,8 +86,8 @@ pub struct Cli {
     /// length-1 ions at the cut end (y1, z1 and x1, or b1 and c1) are left out of the matching. The
     /// enzyme is each pepXML's own (MSFragger's parameters, else `<sample_enzyme>`); a nonspecific
     /// digestion has no such residue. PTMProphet-rs's own: PTMProphet has no such option.
-    #[arg(long, value_enum, value_name = "MODE", default_value_t = CleavageSite::Hard)]
-    pub cleavage_site: CleavageSite,
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = CleavageBlock::Hard)]
+    pub cleavage_block: CleavageBlock,
 
     /// Forbid two modifications on the same residue (PTMProphet `NOSTACK`).
     #[arg(long)]
@@ -136,7 +136,7 @@ pub struct Config {
     /// The PTMProphet command-line tokens (`NOSTACK KEEPOLD STATIC FRAGPPMTOL=10 ...`) that stand
     /// for the resolved options → header `options="..."`. Built by `build_opt_string`: `KEEPOLD`,
     /// `STATIC`, `FRAGPPMTOL`, `EM`, `NIONS`, the mods, `MINPROB`, PTMProphet-rs's own
-    /// `CLEAVAGESITE` and `MAXTHREADS=1` are always written; `NOSTACK` only with `--no-stack`,
+    /// `CLEAVAGEBLOCK` and `MAXTHREADS=1` are always written; `NOSTACK` only with `--no-stack`,
     /// `CIONS` only when it is not `y`, and `MAXFRAGZ` only when it is not 0. PTMProphet-rs's
     /// `--threads` and the file paths are not written.
     pub opt_string: String,
@@ -150,9 +150,9 @@ pub struct Config {
     pub mod_prec: u32,   // --mod-prec (=0)
     pub min_o: i32,      // --min-o (=0)
     pub max_frag_z: i32, // --max-frag-z (=0)
-    /// `--cleavage-site`: how a modification that blocks the enzyme is placed on the residue the
+    /// `--cleavage-block`: how a modification that blocks the enzyme is placed on the residue the
     /// enzyme cut at.
-    pub cleavage_site: CleavageSite,
+    pub cleavage_block: CleavageBlock,
     /// Explicit `--threads N` (None = all logical CPUs). Wired into the worker pool at startup.
     pub threads: Option<usize>,
 
@@ -175,10 +175,10 @@ pub struct Config {
     pub out_file: PathBuf,
 }
 
-/// `--cleavage-site`: how a modification that blocks the enzyme is placed on the residue the enzyme
-/// cut at ([`crate::mpx::Mpx::apply_cleavage_site`]).
+/// `--cleavage-block`: how a modification that blocks the enzyme is placed on the residue the enzyme
+/// cut at ([`crate::mpx::Mpx::apply_cleavage_block`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum CleavageSite {
+pub enum CleavageBlock {
     /// The residue is no candidate site; the other sites share its probability.
     Hard,
     /// The residue is no candidate next to another candidate site; otherwise it is scored and
@@ -188,13 +188,13 @@ pub enum CleavageSite {
     Off,
 }
 
-impl CleavageSite {
-    /// The mode as `--cleavage-site` spells it.
+impl CleavageBlock {
+    /// The mode as `--cleavage-block` spells it.
     pub fn as_str(self) -> &'static str {
         match self {
-            CleavageSite::Hard => "hard",
-            CleavageSite::Soft => "soft",
-            CleavageSite::Off => "off",
+            CleavageBlock::Hard => "hard",
+            CleavageBlock::Soft => "soft",
+            CleavageBlock::Off => "off",
         }
     }
 }
@@ -273,7 +273,7 @@ impl Config {
             mod_prec: cli.mod_prec,
             min_o: cli.min_o,
             max_frag_z: cli.max_frag_z,
-            cleavage_site: cli.cleavage_site,
+            cleavage_block: cli.cleavage_block,
             threads: cli.threads,
             nostack: cli.no_stack,
             static_tol: cli.static_tol,
@@ -401,7 +401,7 @@ fn default_out_path(pep: &Path) -> PathBuf {
 /// as `NAME=value`, and the mod string as given. PTMProphet-rs emits the tokens in the order of
 /// FragPipe's PTMProphet command line
 /// (`NOSTACK KEEPOLD STATIC FRAGPPMTOL=10 EM=1 NIONS=b <mods> MINPROB=0.5`), then a non-default
-/// `MAXFRAGZ`, then PTMProphet-rs's own `CLEAVAGESITE=<mode>` (`--cleavage-site`, which PTMProphet
+/// `MAXFRAGZ`, then PTMProphet-rs's own `CLEAVAGEBLOCK=<mode>` (`--cleavage-block`, which PTMProphet
 /// does not have), then the `MAXTHREADS=1 ` FragPipe appended to its per-file (single-thread)
 /// PTMProphet invocation; PTMProphet-rs's own worker count does not affect results and is
 /// deliberately not reflected here. Floats use Rust's shortest round-tripping form
@@ -438,9 +438,9 @@ fn build_opt_string(cli: &Cli, frag_tol: f64, nions: &[IonKind], cions: &[IonKin
     if cli.max_frag_z != 0 {
         s.push_str(&format!("MAXFRAGZ={} ", cli.max_frag_z));
     }
-    // `--cleavage-site`, PTMProphet-rs's own and always in effect, so the output says how the residue
+    // `--cleavage-block`, PTMProphet-rs's own and always in effect, so the output says how the residue
     // the enzyme cut at was treated.
-    s.push_str(&format!("CLEAVAGESITE={} ", cli.cleavage_site.as_str()));
+    s.push_str(&format!("CLEAVAGEBLOCK={} ", cli.cleavage_block.as_str()));
     // FragPipe passed PTMProphet `MAXTHREADS=1` last; PTMProphet echoed it like every other token.
     s.push_str("MAXTHREADS=1 ");
     s
@@ -546,22 +546,22 @@ fn parse_ion_series(spec: &str, nterm: bool) -> Result<Vec<IonKind>> {
 mod tests {
     use super::*;
 
-    /// `--cleavage-site` is `hard` unless given, takes `hard`, `soft` or `off`, and is written to
-    /// `options` as `CLEAVAGESITE=`.
+    /// `--cleavage-block` is `hard` unless given, takes `hard`, `soft` or `off`, and is written to
+    /// `options` as `CLEAVAGEBLOCK=`.
     #[test]
-    fn cleavage_site_defaults_to_hard_and_is_written_to_options() {
+    fn cleavage_block_defaults_to_hard_and_is_written_to_options() {
         let c = cli(&["--static", "--mods", "KYS:422.16238"]).unwrap();
-        assert_eq!(c.cleavage_site, CleavageSite::Hard);
+        assert_eq!(c.cleavage_block, CleavageBlock::Hard);
         assert_eq!(
             build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]),
-            "KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=b KYS:422.16238 MINPROB=0.5 CLEAVAGESITE=hard MAXTHREADS=1 "
+            "KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=b KYS:422.16238 MINPROB=0.5 CLEAVAGEBLOCK=hard MAXTHREADS=1 "
         );
-        for (mode, want) in [("hard", CleavageSite::Hard), ("soft", CleavageSite::Soft), ("off", CleavageSite::Off)] {
-            let c = cli(&["--static", "--mods", "M:15.9949", "--cleavage-site", mode]).unwrap();
-            assert_eq!(c.cleavage_site, want);
-            assert!(build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]).contains(&format!("CLEAVAGESITE={mode} ")));
+        for (mode, want) in [("hard", CleavageBlock::Hard), ("soft", CleavageBlock::Soft), ("off", CleavageBlock::Off)] {
+            let c = cli(&["--static", "--mods", "M:15.9949", "--cleavage-block", mode]).unwrap();
+            assert_eq!(c.cleavage_block, want);
+            assert!(build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]).contains(&format!("CLEAVAGEBLOCK={mode} ")));
         }
-        let err = cli(&["--static", "--mods", "M:15.9949", "--cleavage-site", "medium"]).unwrap_err();
+        let err = cli(&["--static", "--mods", "M:15.9949", "--cleavage-block", "medium"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
@@ -672,7 +672,7 @@ mod tests {
             let err = cli(&["--mods", "M:15.9949", flag]).unwrap_err();
             assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{flag}");
         }
-        // Valued flags, among them the b1/y1 and blocking options `--cleavage-site` replaced.
+        // Valued flags, among them the b1/y1 and blocking options `--cleavage-block` replaced.
         for (flag, value) in [
             ("--ppm-tol", "1"),
             ("--skip-ions", "y1"),
@@ -725,7 +725,7 @@ mod tests {
             let c = cli(&["--static", "--mods", "M:15.9949", z]).unwrap();
             assert_eq!(
                 build_opt_string(&c, 15.0, &[IonKind::B], &[IonKind::Y]),
-                format!("KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=b M:15.9949 MINPROB=0.5 {echo}CLEAVAGESITE=hard MAXTHREADS=1 ")
+                format!("KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=b M:15.9949 MINPROB=0.5 {echo}CLEAVAGEBLOCK=hard MAXTHREADS=1 ")
             );
         }
     }
@@ -733,7 +733,7 @@ mod tests {
     /// FragPipe's default PTMProphet-rs command line reproduces the `options` string PTMProphet
     /// printed for
     /// `NOSTACK KEEPOLD STATIC FRAGPPMTOL=10 EM=1 NIONS=b <mods> MINPROB=0.5 MAXTHREADS=1`, with
-    /// PTMProphet-rs's own `CLEAVAGESITE=hard` before `MAXTHREADS`.
+    /// PTMProphet-rs's own `CLEAVAGEBLOCK=hard` before `MAXTHREADS`.
     #[test]
     fn opt_string_matches_ptmprophet_for_fragpipe_default() {
         let c = cli(&[
@@ -745,7 +745,7 @@ mod tests {
         let cions = parse_ion_series(&c.c_ions, false).unwrap();
         assert_eq!(
             build_opt_string(&c, 10.0, &nions, &cions),
-            "NOSTACK KEEPOLD STATIC FRAGPPMTOL=10 EM=1 NIONS=b STY:79.966331,M:15.9949 MINPROB=0.5 CLEAVAGESITE=hard MAXTHREADS=1 "
+            "NOSTACK KEEPOLD STATIC FRAGPPMTOL=10 EM=1 NIONS=b STY:79.966331,M:15.9949 MINPROB=0.5 CLEAVAGEBLOCK=hard MAXTHREADS=1 "
         );
     }
 
@@ -760,7 +760,7 @@ mod tests {
         let cions = parse_ion_series(&c.c_ions, false).unwrap();
         assert_eq!(
             build_opt_string(&c, 15.0, &nions, &cions),
-            "KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=a,b CIONS=y,z M:15.9949 MINPROB=0.5 CLEAVAGESITE=hard MAXTHREADS=1 "
+            "KEEPOLD STATIC FRAGPPMTOL=15 EM=1 NIONS=a,b CIONS=y,z M:15.9949 MINPROB=0.5 CLEAVAGEBLOCK=hard MAXTHREADS=1 "
         );
     }
 

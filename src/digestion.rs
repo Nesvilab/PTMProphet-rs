@@ -11,7 +11,7 @@
 //!   y1 of K (147.11) can sit under the scan range while a modification's own fragment ions mimic
 //!   the modified one.
 //! * A modification that blocks the enzyme is not placed on the residue the enzyme cut at, as
-//!   `--cleavage-site` says. A modification keeps a residue cleavable when it is a label put on
+//!   `--cleavage-block` says. A modification keeps a residue cleavable when it is a label put on
 //!   before digestion that the enzyme still cuts after ([`keeps_cleavage`]).
 
 /// The 20 standard amino acids. A specificity that cuts at all of them cuts anywhere.

@@ -520,7 +520,7 @@ mod tests {
             mod_prec: 0,
             min_o: 0,
             max_frag_z: 0,
-            cleavage_site: crate::config::CleavageSite::Hard,
+            cleavage_block: crate::config::CleavageBlock::Hard,
             threads: None,
             nostack: true,
             static_tol: true,
