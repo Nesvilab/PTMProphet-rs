@@ -36,11 +36,10 @@ pub enum PtmProphetRsError {
 impl fmt::Display for PtmProphetRsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PtmProphetRsError::Usage(m) => write!(f, "usage: {m}"),
-            PtmProphetRsError::UnsupportedOption(m) => write!(f, "unsupported option in PTMProphet-rs build: {m}"),
-            PtmProphetRsError::Io { path, source } => write!(f, "I/O error on {}: {source}", path.display()),
-            PtmProphetRsError::PepXml(m) => write!(f, "pepXML error: {m}"),
-            PtmProphetRsError::Mzml(m) => write!(f, "mzML error: {m}"),
+            PtmProphetRsError::Usage(m) | PtmProphetRsError::UnsupportedOption(m) => write!(f, "{m}"),
+            PtmProphetRsError::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            PtmProphetRsError::PepXml(m) => write!(f, "pepXML: {m}"),
+            PtmProphetRsError::Mzml(m) => write!(f, "mzML: {m}"),
             PtmProphetRsError::StaticModConflict { residue, m1, m2 } => {
                 write!(f, "conflicting static modification on '{residue}': {m1} vs {m2}")
             }

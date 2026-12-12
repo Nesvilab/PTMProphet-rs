@@ -391,26 +391,6 @@ impl<'a> Mpx<'a> {
         Some(self.localized_positions()[t].iter().filter_map(|p| scores.get(p).map(|s| s.prob)).collect())
     }
 
-    /// After [`Mpx::compute_probs`], under soft `--cleavage-block`: whether a residue the enzyme cut
-    /// at is written as a site of a type the rule holds it for (at [`SOFT_CUT_SITE_MIN_PROB`] or
-    /// more), and whether the rule passed one over for another site (the probabilities alone would
-    /// have placed a mod there).
-    pub fn soft_cut_calls(&self) -> (bool, bool) {
-        if self.soft_cut.iter().all(Vec::is_empty) {
-            return (false, false);
-        }
-        let (with_rule, without) = (self.localized_positions(), self.positions(false));
-        let (mut written, mut passed_over) = (false, false);
-        for (t, held) in self.soft_cut.iter().enumerate() {
-            for r in held {
-                let (w, wo) = (with_rule[t].contains(r), without[t].contains(r));
-                written |= w;
-                passed_over |= wo && !w;
-            }
-        }
-        (written, passed_over)
-    }
-
     /// True if any type has a localization to report: a residue mod present (`nmods > 0`) or a
     /// terminal mod on this PSM.
     pub fn has_work(&self) -> bool {
@@ -1318,18 +1298,15 @@ mod tests {
         // K7 favoured but below 0.9: Y2 is written, at its own 0.4 (also with K7 at 0.8).
         with_probs(&mut m, 0.4, 0.6);
         assert_eq!(m.localized_positions()[1], vec![1]);
-        assert_eq!(m.soft_cut_calls(), (false, true));
         assert_eq!(m.soft_cut_written_probs(1), Some(vec![0.4]));
         with_probs(&mut m, 0.2, 0.8);
         assert_eq!(m.localized_positions()[1], vec![1]);
         // K7 at 0.9 or more: written there.
         with_probs(&mut m, 0.05, 0.95);
         assert_eq!(m.localized_positions()[1], vec![6]);
-        assert_eq!(m.soft_cut_calls(), (true, false));
         // Y2 favoured: written there, the rule did nothing.
         with_probs(&mut m, 0.7, 0.3);
         assert_eq!(m.localized_positions()[1], vec![1]);
-        assert_eq!(m.soft_cut_calls(), (false, false));
         // Without the rule, the probabilities alone decide.
         let mut plain = Mpx::build(&cfg(), &mt, &tb, "AYPEPEK", &label(7, 128.09496), 2, 0.0);
         with_probs(&mut plain, 0.4, 0.6);
@@ -1432,7 +1409,6 @@ mod tests {
         set(&mut m, 2, &[(2, 1.0)]);
         assert!(m.positions(true)[2].is_empty(), "the rule alone would drop the T mod");
         assert_eq!(m.localized_positions(), vec![vec![3], vec![1], vec![2]]);
-        assert_eq!(m.soft_cut_calls(), (true, false));
     }
 
     /// `--max-frag-z` 0 or below: the precursor charge plus Z, from 1 up to the precursor charge.

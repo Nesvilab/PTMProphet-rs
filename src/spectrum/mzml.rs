@@ -92,13 +92,13 @@ impl MzmlReader {
         let (scan_to_index, repeated) = build_scan_index(&reader);
         if scan_to_index.is_empty() {
             return Err(PtmProphetRsError::Mzml(format!(
-                "empty or unindexed spectrum list in {}",
+                "no indexed spectra in {}",
                 path.display()
             )));
         }
         if repeated > 0 {
             log::warn!(
-                "{} spectra in {} repeat an earlier spectrum's scan number; a PSM looked up by such a scan number gets the later spectrum",
+                "{} spectra in {} reuse a scan number; PSMs on those scans get the last one",
                 repeated,
                 path.display()
             );
@@ -120,9 +120,9 @@ impl MzmlReader {
         let mut guard = self
             .inner
             .lock()
-            .map_err(|_| PtmProphetRsError::Mzml("mzML reader lock poisoned".into()))?;
+            .map_err(|_| PtmProphetRsError::Mzml("reader lock poisoned".into()))?;
         let spec = guard.get_spectrum_by_index(ord).ok_or_else(|| {
-            PtmProphetRsError::Mzml(format!("scan {scan} (index {ord}) unreadable in {}", self.path.display()))
+            PtmProphetRsError::Mzml(format!("cannot read scan {scan} (index {ord}) in {}", self.path.display()))
         })?;
         Ok(convert_spectrum(&spec, scan))
     }

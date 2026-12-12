@@ -209,30 +209,29 @@ impl Config {
     pub fn from_cli(cli: Cli) -> Result<Config> {
         if cli.em != 1 {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
-                "--em {} (only --em 1 is implemented)",
+                "--em {} is not supported; use --em 1",
                 cli.em
             )));
         }
-        // Without STATIC, PTMProphet estimates a fragment mass offset and tolerance for each PSM.
+        // Without STATIC, PTMProphet estimates a fragment mass offset and tolerance for each PSM,
+        // which PTMProphet-rs does not implement.
         if !cli.static_tol {
             return Err(PtmProphetRsError::UnsupportedOption(
-                "a run without --static (PTMProphet's per-PSM estimate of the fragment mass offset \
-                 and tolerance is not implemented; pass --static)"
-                    .into(),
+                "runs without --static are not supported; add --static".into(),
             ));
         }
         // A nonzero MINO also makes PTMProphet adjust mean_best_prob by its MINO factors (which it
         // computes only for MINO above 0); PTMProphet-rs has no MINO correction.
         if cli.min_o != 0 {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
-                "--min-o {} (only --min-o 0 is implemented)",
+                "--min-o {} is not supported; use --min-o 0",
                 cli.min_o
             )));
         }
         // PTMProphet-rs matches and writes modification masses at PTMProphet's MODPREC=0 only.
         if cli.mod_prec != 0 {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
-                "--mod-prec {} (only --mod-prec 0 is implemented)",
+                "--mod-prec {} is not supported; use --mod-prec 0",
                 cli.mod_prec
             )));
         }
@@ -240,7 +239,7 @@ impl Config {
         if let Some(v) = cli.frag_ppm_tol {
             if v.is_nan() || v < 0.0 {
                 return Err(PtmProphetRsError::UnsupportedOption(format!(
-                    "--frag-ppm-tol {v} (the tolerance must be 0 or more)"
+                    "--frag-ppm-tol {v}: must be 0 or more"
                 )));
             }
         }
@@ -323,7 +322,7 @@ pub fn parse_filelist(path: &Path) -> Result<Vec<InputSpec>> {
             if lower.ends_with(".pep.xml") || lower.ends_with(".pepxml") {
                 if pep_xml.is_some() {
                     return Err(PtmProphetRsError::Usage(format!(
-                        "file-list {} line {}: more than one pep.xml on a line",
+                        "file-list {} line {}: more than one pep.xml",
                         path.display(),
                         i + 1
                     )));
@@ -333,7 +332,7 @@ pub fn parse_filelist(path: &Path) -> Result<Vec<InputSpec>> {
                 mzmls.push(PathBuf::from(tok));
             } else {
                 return Err(PtmProphetRsError::Usage(format!(
-                    "file-list {} line {}: unrecognized entry '{}' (expected *.pep.xml or *.mzML)",
+                    "file-list {} line {}: '{}' is neither a pep.xml nor an mzML",
                     path.display(),
                     i + 1,
                     tok
@@ -342,7 +341,7 @@ pub fn parse_filelist(path: &Path) -> Result<Vec<InputSpec>> {
         }
         let pep_xml = pep_xml.ok_or_else(|| {
             PtmProphetRsError::Usage(format!(
-                "file-list {} line {}: no pep.xml file named",
+                "file-list {} line {}: no pep.xml",
                 path.display(),
                 i + 1
             ))
@@ -351,14 +350,14 @@ pub fn parse_filelist(path: &Path) -> Result<Vec<InputSpec>> {
             1 => mzmls.into_iter().next().unwrap(),
             0 => {
                 return Err(PtmProphetRsError::Usage(format!(
-                    "file-list {} line {}: no mzML file named (each pep.xml must be paired with exactly one *.mzML)",
+                    "file-list {} line {}: no mzML (each pep.xml needs exactly one)",
                     path.display(),
                     i + 1
                 )))
             }
             n => {
                 return Err(PtmProphetRsError::Usage(format!(
-                    "file-list {} line {}: {} mzML files named (each pep.xml takes exactly one *.mzML)",
+                    "file-list {} line {}: {} mzML files (each pep.xml needs exactly one)",
                     path.display(),
                     i + 1,
                     n
@@ -371,7 +370,7 @@ pub fn parse_filelist(path: &Path) -> Result<Vec<InputSpec>> {
 
     if inputs.is_empty() {
         return Err(PtmProphetRsError::Usage(format!(
-            "file-list {} names no pep.xml inputs",
+            "file-list {} has no pep.xml",
             path.display()
         )));
     }
@@ -478,18 +477,18 @@ pub fn parse_mod_string(mod_string: &str) -> Result<Vec<ModType>> {
         let parts: Vec<&str> = token.split(':').collect();
         if parts.len() < 2 {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
-                "--mods token '{token}' is not of the form AAs:shift (e.g. STY:79.966331)"
+                "--mods '{token}': expected AAs:shift, e.g. STY:79.966331"
             )));
         }
         if parts.len() > 2 {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
-                "--mods token '{token}': neutral-loss suffixes in --mods are not implemented in PTMProphet-rs"
+                "--mods '{token}': neutral losses are not supported"
             )));
         }
         let (aa_str, shift_str) = (parts[0], parts[1]);
         let shift: f64 = shift_str.parse().map_err(|_| {
             PtmProphetRsError::UnsupportedOption(format!(
-                "--mods token '{token}': '{shift_str}' is not a mass shift"
+                "--mods '{token}': '{shift_str}' is not a number"
             ))
         })?;
         if let Some(&idx) = seen.get(shift_str) {
@@ -515,7 +514,7 @@ pub fn parse_mod_string(mod_string: &str) -> Result<Vec<ModType>> {
 /// `a`/`b`/`c` when `nterm`, else `x`/`y`/`z` — and no letter may repeat (PTMProphet would match
 /// a repeated series twice).
 fn parse_ion_series(spec: &str, nterm: bool) -> Result<Vec<IonKind>> {
-    let (flag, valid) = if nterm { ("--n-ions", "a/b/c") } else { ("--c-ions", "x/y/z") };
+    let (flag, valid) = if nterm { ("--n-ions", "a, b or c") } else { ("--c-ions", "x, y or z") };
     let mut out: Vec<IonKind> = Vec::new();
     for piece in spec.split(',') {
         let mut chars = piece.chars();
@@ -527,14 +526,13 @@ fn parse_ion_series(spec: &str, nterm: bool) -> Result<Vec<IonKind>> {
         };
         let kind = kind.ok_or_else(|| {
             PtmProphetRsError::UnsupportedOption(format!(
-                "{flag} '{spec}': '{piece}' is not one {valid} ion letter (separate series with \
-                 commas, e.g. {})",
+                "{flag} '{spec}': '{piece}' is not {valid} (separate with commas, e.g. {})",
                 if nterm { "a,b" } else { "y,z" }
             ))
         })?;
         if out.contains(&kind) {
             return Err(PtmProphetRsError::UnsupportedOption(format!(
-                "{flag} '{spec}': '{piece}' is given more than once"
+                "{flag} '{spec}': '{piece}' repeats"
             )));
         }
         out.push(kind);
@@ -639,11 +637,11 @@ mod tests {
     #[test]
     fn mod_string_rejects_tokens_ptmprophet_reads_differently() {
         for (mods, expected) in [
-            ("STY,79.9663", "'STY' is not of the form AAs:shift"),
-            ("M:15.9949,STY", "'STY' is not of the form AAs:shift"),
-            ("M:15.9949,,STY:79.966331", "'' is not of the form AAs:shift"),
-            ("M:15.9949,", "'' is not of the form AAs:shift"),
-            ("M:abc", "'abc' is not a mass shift"),
+            ("STY,79.9663", "'STY': expected AAs:shift"),
+            ("M:15.9949,STY", "'STY': expected AAs:shift"),
+            ("M:15.9949,,STY:79.966331", "'': expected AAs:shift"),
+            ("M:15.9949,", "'': expected AAs:shift"),
+            ("M:abc", "'abc' is not a number"),
         ] {
             let err = parse_mod_string(mods).unwrap_err().to_string();
             assert!(err.contains(expected), "{mods}: {err}");
@@ -653,10 +651,7 @@ mod tests {
     #[test]
     fn mod_string_rejects_neutral_loss_suffix() {
         let err = parse_mod_string("M:15.9949,STY:79.966331:97.976896").unwrap_err().to_string();
-        assert!(
-            err.contains("neutral-loss suffixes in --mods are not implemented in PTMProphet-rs"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("neutral losses are not supported"), "unexpected error: {err}");
         assert!(err.contains("STY:79.966331:97.976896"), "error does not name the token: {err}");
     }
 
@@ -693,14 +688,14 @@ mod tests {
     #[test]
     fn unimplemented_options_are_rejected() {
         let err = from_cli_error(&["--mods", "M:15.9949"]);
-        assert!(err.contains("a run without --static"), "{err}");
+        assert!(err.contains("runs without --static are not supported"), "{err}");
         for (flag, value) in [("--min-o", "1"), ("--min-o=-1", ""), ("--mod-prec", "2")] {
             let mut args = vec!["--mods", "M:15.9949", "--static", flag];
             if !value.is_empty() {
                 args.push(value);
             }
             let err = from_cli_error(&args);
-            assert!(err.contains("is implemented"), "{flag} {value}: {err}");
+            assert!(err.contains("is not supported"), "{flag} {value}: {err}");
         }
         let err = from_cli_error(&["--mods", "M:15.9949", "--static", "--frag-ppm-tol=-5"]);
         assert!(err.contains("--frag-ppm-tol -5"), "{err}");

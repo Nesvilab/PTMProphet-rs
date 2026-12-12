@@ -33,12 +33,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::config::{CleavageBlock, Config, InputSpec};
-use crate::digestion::{CutEnds, Specificity};
+use crate::config::{Config, InputSpec};
+use crate::digestion::Specificity;
 use crate::em::kdmodel::KdModel;
 use crate::em::train::EmEvidence;
 use crate::error::{PtmProphetRsError, Result};
-use crate::mpx::{CutSiteAction, Mpx};
+use crate::mpx::Mpx;
 use crate::pepxml::index::InputIndex;
 use crate::pepxml::psm::{for_each_psm, PsmRecord};
 use crate::pepxml::roc::InfoLocs as RocInfoLocs;
@@ -52,10 +52,6 @@ struct WorkItem<'a> {
     psm: PsmRecord,
     mpx: Mpx<'a>,
     processed: bool,
-    /// The ends of the peptide the enzyme cut at one of its residues.
-    cut_ends: CutEnds,
-    /// What `--cleavage-block` did to this PSM; `None` where it did nothing.
-    cut_site: Option<CutSiteAction>,
 }
 
 /// One input pepXML's processed work, carried from the match pass through to its own output write.
@@ -98,29 +94,13 @@ pub fn run(config: &Config) -> Result<()> {
     // `Mpx` persist into that file's own EM train and output write.
     let mut files: Vec<FileWork> = Vec::with_capacity(n_files);
     let mut total_items = 0usize;
-    let mut cut_sites = CutSiteCounts::default();
     for (i, (spec, file)) in config.inputs.iter().zip(scanned).enumerate() {
-        if file.enzyme.is_empty() {
-            log::info!(
-                "Nonspecific digestion in {}: b1 and y1 are matched, and no residue counts as one the enzyme cut at",
-                spec.pep_xml.display()
-            );
-        }
         let mut items = build_work_items(config, &index, &file.enzyme, file.psms);
+        log::info!("File {}/{} ({}): {} PSMs to localize", i + 1, n_files, display_name(&spec.pep_xml), items.len());
         let store = load_store(&items)?;
         process_all(&mut items, &store);
         drop(store);
-        cut_sites.add_matched(&items);
         total_items += items.len();
-        if n_files > 1 {
-            log::info!(
-                "File {}/{}: {} — {} PSMs to localize",
-                i + 1,
-                n_files,
-                display_name(&spec.pep_xml),
-                items.len()
-            );
-        }
         files.push(FileWork { spec, items });
     }
     timer.mark_n("process_all (parallel match, all files)", total_items);
@@ -144,7 +124,6 @@ pub fn run(config: &Config) -> Result<()> {
         }
 
         let contributions = build_contributions(&mut fw.items, config, &index, &model);
-        cut_sites.add_soft_calls(&fw.items);
 
         // Assemble blocks (last-wins on a duplicate scan, in input order) and the ROC accumulator
         // (prob-weighted InfoLocs per mod type, pushed in input order).
@@ -166,7 +145,6 @@ pub fn run(config: &Config) -> Result<()> {
         });
     }
     timer.mark_n("per-file EM train + build (PASS B+C)", n_files);
-    cut_sites.log(config.cleavage_block);
 
     // Free the per-file match state before the write fan-out (the blocks are self-contained Strings).
     drop(files);
@@ -323,82 +301,13 @@ fn build_work_items<'a>(
             psm.charge,
             psm.calc_neut_mass,
         );
-        let cut_ends = crate::digestion::cut_ends(enzyme, &psm.pep_seq, &psm.prev_aa, &psm.next_aa);
-        mpx.set_cut_ends(cut_ends);
-        let cut_site = mpx.apply_cleavage_block(config.cleavage_block);
-        mpx.has_work().then_some(WorkItem { psm, mpx, processed: false, cut_ends, cut_site })
+        mpx.set_cut_ends(crate::digestion::cut_ends(enzyme, &psm.pep_seq, &psm.prev_aa, &psm.next_aa));
+        mpx.apply_cleavage_block(config.cleavage_block);
+        mpx.has_work().then_some(WorkItem { psm, mpx, processed: false })
     })
     .into_iter()
     .flatten()
     .collect()
-}
-
-/// What the cut ends did over the run, counted over the PSMs whose spectrum was found (the others
-/// are written without localization): the PSMs with a cut end at each side, whose length-1 ions of
-/// that side were not matched; the PSMs `--cleavage-block` acted on (hard: a cut residue left the
-/// candidate sites; soft: it is written as a site only at `SOFT_CUT_SITE_MIN_PROB` or more, or left
-/// out where a candidate site is next to it), those of them the search had placed a blocking
-/// modification on, and (soft) those left out for an adjacent site, those written at the cut residue
-/// and those whose probabilities alone would have put a mod there but got another site.
-#[derive(Default)]
-struct CutSiteCounts {
-    c_ends: usize,
-    n_ends: usize,
-    acted_on: usize,
-    searched_there: usize,
-    adjacent: usize,
-    written_there: usize,
-    passed_over: usize,
-}
-
-impl CutSiteCounts {
-    /// After the match: count one file's processed PSMs with a cut end, and those the rule acted on.
-    fn add_matched(&mut self, items: &[WorkItem]) {
-        for it in items.iter().filter(|it| it.processed) {
-            self.c_ends += usize::from(it.cut_ends.c);
-            self.n_ends += usize::from(it.cut_ends.n);
-            if let Some(c) = it.cut_site {
-                self.acted_on += 1;
-                self.searched_there += usize::from(c.searched_there);
-                self.adjacent += usize::from(c.adjacent);
-            }
-        }
-    }
-
-    /// After the probabilities: count one file's processed PSMs whose cut residue soft mode wrote
-    /// as a site, or passed over for another.
-    fn add_soft_calls(&mut self, items: &[WorkItem]) {
-        for it in items.iter().filter(|it| it.processed && it.cut_site.is_some()) {
-            let (written, passed_over) = it.mpx.soft_cut_calls();
-            self.written_there += usize::from(written);
-            self.passed_over += usize::from(passed_over);
-        }
-    }
-
-    /// Log the counts: a heading line, then one indented line per count.
-    fn log(&self, mode: CleavageBlock) {
-        log::info!("Cut ends: {} PSMs ended at a residue the enzyme cut at", self.c_ends + self.n_ends);
-        log::info!("  {} PSMs at the C-terminal end, matched without y1, z1 and x1", self.c_ends);
-        log::info!("  {} PSMs at the N-terminal end, matched without b1 and c1", self.n_ends);
-        let min_prob = crate::mpx::SOFT_CUT_SITE_MIN_PROB;
-        match mode {
-            CleavageBlock::Off => return,
-            CleavageBlock::Hard => log::info!(
-                "Cleavage sites (--cleavage-block hard): {} PSMs had a residue the enzyme cut at left out as the site of a modification that blocks the enzyme",
-                self.acted_on
-            ),
-            CleavageBlock::Soft => log::info!(
-                "Cleavage sites (--cleavage-block soft): {} PSMs had a residue the enzyme cut at limited as the site of a modification that blocks the enzyme",
-                self.acted_on
-            ),
-        }
-        log::info!("  {} PSMs of them had the modification there in the search", self.searched_there);
-        if mode == CleavageBlock::Soft {
-            log::info!("  {} PSMs had it left out as a site, for a candidate site next to it", self.adjacent);
-            log::info!("  {} PSMs had it written as the site, at probability {min_prob} or more", self.written_there);
-            log::info!("  {} PSMs had it passed over for another site, below probability {min_prob}", self.passed_over);
-        }
-    }
 }
 
 /// Decode every needed spectrum once, grouped by run file (each file decoded in parallel). A missing
@@ -418,7 +327,7 @@ fn load_store(items: &[WorkItem]) -> Result<SpectrumStore> {
         let missing = requests.iter().filter(|(scan, _)| !spectra.contains_key(scan)).count();
         if missing > 0 {
             log::warn!(
-                "{} of {} PSMs have no matching spectrum in {}; they are written without localization",
+                "{} of {} PSMs have no spectrum in {}; written without localization",
                 missing,
                 requests.len(),
                 file.display()
@@ -453,14 +362,14 @@ fn resolve_spectrum_file(listed: &Path) -> Result<PathBuf> {
     match fallbacks.iter().find(|p| p.exists()) {
         Some(found) => {
             log::warn!(
-                "Calibrated mzML {} does not exist (MSFragger writes none for a run with too few PSMs to calibrate); reading spectra from {} instead",
+                "{} not found, likely too few PSMs to calibrate; using {}",
                 listed.display(),
                 found.display()
             );
             Ok(found.clone())
         }
         None => Err(PtmProphetRsError::Mzml(format!(
-            "{} does not exist, and neither does {} or {}",
+            "none of {}, {}, {} exists",
             listed.display(),
             fallbacks[0].display(),
             fallbacks[1].display()
@@ -541,6 +450,7 @@ pub fn read_em_evidence(config: &Config, index: &InputIndex) -> Result<EmEvidenc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CleavageBlock;
     use crate::model::masses::IonKind;
     use crate::model::modspec::ModType;
     use std::path::PathBuf;

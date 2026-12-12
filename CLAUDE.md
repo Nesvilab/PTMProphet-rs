@@ -119,10 +119,17 @@ All runtime messages go through the **`log` crate**, routed by the `env_logger` 
 
 ### Style
 
-- Lead with a capitalized word: `"Parsing UniMod database"`, `"Wrote {n} transitions to {…}"`.
+- Lead with a capitalized word, a count or a path: `"File {i}/{n} ({name}): {k} PSMs to localize"`,
+  `"{m} of {k} PSMs have no spectrum in {path}; written without localization"`.
 - Include counts **with units**: `"{} PSMs annotated"`, `"{} transition rows"`, `"{:.1}s"`.
 - Render paths with `Path::display()`, never `{:?}` on the raw `Path`.
-- Indent sub-items under a heading line with two leading spaces (e.g. `"  {}: {} PSMs used in fit"`).
+- At `info`, print only what a FragPipe user needs: the file being localized with its PSM count,
+  and the run time. No summaries of internal counts (cut ends, `--cleavage-block` actions).
+- One fact per message, under about 100 characters not counting paths; the README holds the why.
+- Show the file name in `info` lines and the full path in warnings and errors.
+- ASCII only: `,` or `;` for a dash, `>=` for `≥`.
+- Error messages carry no kind prefix such as `usage:` (`main` prints `error: ` before them); only
+  `pepXML: ` and `mzML: ` name the input. Say what to do: `"--em 2 is not supported; use --em 1"`.
 
 ### Format & verbosity
 
