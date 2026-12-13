@@ -283,7 +283,8 @@ fn collect_eligible_psms(config: &Config, index: &InputIndex, content: &str) -> 
 /// parallel across the file's PSMs. Each PSM is moved out of `psms` via `mem::take` (no clone); the
 /// returned items preserve input order (load-bearing for the in-order EM harvest and ROC tables).
 /// `enzyme` is the PSMs' own file's: it gives each PSM's cut ends, at which the length-1 ions are
-/// not matched and `--cleavage-block` acts ([`Mpx::apply_cleavage_block`]).
+/// not matched (except under `--cleavage-block off`) and `--cleavage-block` acts
+/// ([`Mpx::apply_cleavage_block`]).
 fn build_work_items<'a>(
     config: &'a Config,
     index: &InputIndex,

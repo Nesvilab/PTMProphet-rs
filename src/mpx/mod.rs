@@ -120,8 +120,15 @@ pub struct Mpx<'a> {
     min_o: i32,
     max_frag_z: i32,
     /// The ends of the peptide the enzyme cut at one of its residues ([`Mpx::set_cut_ends`]): the
-    /// length-1 ions of that side are not matched.
+    /// length-1 ions of that side are not matched, unless [`Mpx::cut_end_ions`].
     cut_ends: CutEnds,
+    /// `--cleavage-block off`: the length-1 ions at a cut end are matched like any other, as in
+    /// PTMProphet. Under `hard` and `soft` they are not: such an ion can vote for a site whatever
+    /// the spectrum shows (a probe-lysine ion at the modified y1's m/z), and those modes judge the
+    /// cut residue by the enzyme instead. `off` has no such judgement, so leaving the ion out there
+    /// would only take away evidence: under `off`, `…KK` with a K-GG would be a tie between the two
+    /// K, which y1 tells apart.
+    cut_end_ions: bool,
     /// N-terminal series to generate (`--n-ions`, a/b/c), in user-specified order.
     nions: Vec<IonKind>,
     /// C-terminal series to generate (`--c-ions`, x/y/z), in user-specified order.
@@ -237,6 +244,7 @@ impl<'a> Mpx<'a> {
             min_o: config.min_o,
             max_frag_z: config.max_frag_z,
             cut_ends: CutEnds::default(),
+            cut_end_ions: config.cleavage_block == CleavageBlock::Off,
             soft_cut: vec![Vec::new(); mod_types.len()],
             nions: config.nions.clone(),
             cions: config.cions.clone(),
@@ -245,7 +253,8 @@ impl<'a> Mpx<'a> {
 
     /// Record the ends of the peptide the enzyme cut at one of its residues
     /// ([`digestion::cut_ends`]): at such an end the length-1 ions of that side (y1, z1 and x1, or b1
-    /// and c1) are not matched, and [`Mpx::apply_cleavage_block`] judges the residue there. Call
+    /// and c1) are not matched unless `--cleavage-block off` ([`Mpx::cut_end_ions`]), and
+    /// [`Mpx::apply_cleavage_block`] judges the residue there. Call
     /// before both, and before [`Mpx::process`].
     pub fn set_cut_ends(&mut self, ends: CutEnds) {
         self.cut_ends = ends;
@@ -653,8 +662,8 @@ impl<'a> Mpx<'a> {
                 }
                 let num_aa = if nterm { i } else { len - i };
                 // At an end the enzyme cut at one of the peptide's residues, the length-1 ion of
-                // that side is not matched, at any charge (`digestion`).
-                if num_aa == 1 && cut_end {
+                // that side is not matched, at any charge (`digestion`), except under `off`.
+                if num_aa == 1 && cut_end && !self.cut_end_ions {
                     continue;
                 }
                 // Fragment m/z in O(1) from the placement's cumulative sums. The add sequence matches
@@ -1177,6 +1186,42 @@ mod tests {
         assert!(k1 > y6, "a cut C-terminal end leaves b1 in (K1 {k1}, Y6 {y6})");
         let (k1, y6) = scores("KPEPEYA", 0, [0, 5], &spec, N_CUT);
         assert!(y6 > k1, "a cut N-terminal end leaves b1 out: y2 places the probe on Y6 (K1 {k1}, Y6 {y6})");
+    }
+
+    /// `--cleavage-block off` matches the length-1 ions at a cut end, as PTMProphet does. PEPTKK
+    /// with one K-GG on K5 or K6 and only the unmodified y1 of K in the spectrum: at a cut C-terminal
+    /// end, `hard`/`soft` leave y1 out and the two placements tie, while `off` matches it and puts
+    /// the K-GG on K5. AYPEPEK with the probe (as above) keeps y1 at a cut end under `off` too.
+    #[test]
+    fn off_matches_the_length_1_ions_at_a_cut_end() {
+        let gg = 114.04293;
+        let mt = vec![ModType { aas: vec!['K'], shift: gg, ptm_label: "K:114.04293".into() }];
+        let tb = ModTables::default();
+        let off = Config { cleavage_block: CleavageBlock::Off, ..cfg() };
+        let y1_k = 128.09496 + masses::MASS_H2O + masses::PROTON_FRAG;
+        let spec = Spectrum { scan: 1, ms_level: 2, precursor_mz: 0.0, precursor_charge: 2, mz: vec![y1_k], intensity: vec![1000.0] };
+        let pep_mods: BTreeMap<usize, f64> = [(5, 128.09496 + gg)].into_iter().collect();
+        let scores = |config: &Config| {
+            let mut m = cut(Mpx::build(config, &mt, &tb, "PEPTKK", &pep_mods, 2, 0.0), C_CUT);
+            assert_eq!(m.types[0].sites, vec![4, 5]);
+            m.process(&spec);
+            (m.types[0].scores[&4].oscore, m.types[0].scores[&5].oscore)
+        };
+        let (k5, k6) = scores(&cfg());
+        assert!((k5 - k6).abs() < 1e-12, "hard/soft: y1 left out, a tie (K5 {k5}, K6 {k6})");
+        let (k5, k6) = scores(&off);
+        assert!(k5 > k6, "off: the unmodified y1 places the K-GG on K5 (K5 {k5}, K6 {k6})");
+
+        let probe = 422.16238;
+        let mt = vec![ModType { aas: vec!['K', 'Y', 'S'], shift: probe, ptm_label: "KYS:422.16238".into() }];
+        let y1_heavy = 128.09496 + probe + masses::MASS_H2O + masses::PROTON_FRAG;
+        let b2_heavy = 71.03711 + 163.06333 + probe + masses::PROTON_FRAG;
+        let spec = Spectrum { scan: 1, ms_level: 2, precursor_mz: 0.0, precursor_charge: 2, mz: vec![y1_heavy, b2_heavy], intensity: vec![1000.0, 100.0] };
+        let pep_mods: BTreeMap<usize, f64> = [(2, 163.06333 + probe)].into_iter().collect();
+        let mut m = cut(Mpx::build(&off, &mt, &tb, "AYPEPEK", &pep_mods, 2, 0.0), C_CUT);
+        m.process(&spec);
+        let (y2, k7) = (m.types[0].scores[&1].oscore, m.types[0].scores[&6].oscore);
+        assert!(k7 > y2, "off: a cut C-terminal end keeps y1 (Y2 {y2}, K7 {k7})");
     }
 
     /// Hard `--cleavage-block`: the cut residue leaves a type's candidate sites while the type still
