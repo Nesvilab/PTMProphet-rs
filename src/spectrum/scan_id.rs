@@ -31,20 +31,20 @@ static POSITIONAL_IDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
-/// Native-ID formats that hold the scan number, highest priority first; the number is capture
-/// group 1 (batmass-io `ScanIdNum.pattern2`).
-static NUMBERED_IDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+/// Native-ID formats that hold the scan number, highest priority first, each with the number to
+/// add to capture group 1 (batmass-io `ScanIdNum.pattern2`).
+static NUMBERED_IDS: LazyLock<Vec<(Regex, i64)>> = LazyLock::new(|| {
     [
-        r"controllerType=0 controllerNumber=1 scan=([0-9]+)", // Thermo
-        r"scan=([0-9]+)", // scan number only: Bruker/Agilent YEP, Bruker BAF, Shimadzu Biotech QTOF
-        r"frame=([0-9]+)", // Bruker TSF; diaTracer before 3.1.6 (later versions write scan=N)
-        r"([0-9]+)",
-        r"spectrum=([0-9]+)",
-        r"scanId=([0-9]+)", // Agilent MassHunter
-        r"index=([0-9]+)",
+        (r"controllerType=0 controllerNumber=1 scan=([0-9]+)", 0), // Thermo
+        (r"scan=([0-9]+)", 0), // scan number only: Bruker/Agilent YEP, Bruker BAF, Shimadzu Biotech QTOF
+        (r"frame=([0-9]+)", 0), // Bruker TSF; diaTracer before 3.1.6 (later versions write scan=N)
+        (r"([0-9]+)", 0),
+        (r"spectrum=([0-9]+)", 0),
+        (r"scanId=([0-9]+)", 0), // Agilent MassHunter
+        (r"index=([0-9]+)", 1), // msconvert, for a file without native IDs: the position, from 0
     ]
     .iter()
-    .map(|p| whole_id(p))
+    .map(|&(p, plus)| (whole_id(p), plus))
     .collect()
 });
 
@@ -58,7 +58,8 @@ fn whole_id(pattern: &str) -> Regex {
 /// reads; MSFragger passes the spectrum's 0-based mzML `index` plus 1.
 ///
 /// After trimming whitespace, an ID that [`is_positional`] gets `fallback`, and any other ID gets
-/// the number from the first format it matches whole, or `fallback` if it matches none. An empty
+/// the number from the first format it matches whole, plus 1 for msconvert's `index=N`, which
+/// counts from 0, or `fallback` if it matches none. An empty
 /// ID, on which batmass-io throws, gets `fallback`. Numbers are read as `i64`, so a number too large
 /// for batmass-io's `int`, on which it throws, is returned as is; only one too large for `i64` gets
 /// `fallback`.
@@ -69,8 +70,10 @@ pub(crate) fn scan_number(native_id: &str, fallback: i64) -> i64 {
     }
     NUMBERED_IDS
         .iter()
-        .find_map(|re| re.captures(id))
-        .map_or(fallback, |caps| caps[1].parse().unwrap_or(fallback))
+        .find_map(|(re, plus)| re.captures(id).map(|caps| (caps, *plus)))
+        .map_or(fallback, |(caps, plus)| {
+            caps[1].parse::<i64>().ok().and_then(|n| n.checked_add(plus)).unwrap_or(fallback)
+        })
 }
 
 /// Whether `native_id`, after trimming whitespace, is in a format that holds more than one number,
@@ -99,7 +102,7 @@ mod tests {
         assert_eq!(23, scan_number("scan=23", 2));
         assert_eq!(23, scan_number("spectrum=23", 2));
         assert_eq!(23, scan_number("scanId=23", 3));
-        assert_eq!(23, scan_number("index=23", 2));
+        assert_eq!(24, scan_number("index=23", 2));
         assert_eq!(2, scan_number("frame=2", 23));
     }
 
@@ -127,7 +130,8 @@ mod tests {
         // IDs that hold the scan number.
         assert_eq!(scan_number("frame=10090", 10090), 10090);
         assert_eq!(scan_number("frame=5", 1), 5, "frame=N gives N, not the fallback");
-        assert_eq!(scan_number("index=3", 1), 3, "index=N gives N, without adding 1");
+        assert_eq!(scan_number("index=3", 1), 4, "index=N counts from 0: it gives N + 1");
+        assert_eq!(scan_number("index=0", 7), 1, "index=N gives N + 1 whatever the fallback");
         assert_eq!(scan_number("  scan=7 ", 1), 7, "surrounding whitespace is ignored");
 
         // IDs with several numbers, or none MSFragger reads, give the fallback.
