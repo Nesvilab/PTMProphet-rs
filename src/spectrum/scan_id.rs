@@ -37,7 +37,7 @@ static NUMBERED_IDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"controllerType=0 controllerNumber=1 scan=([0-9]+)", // Thermo
         r"scan=([0-9]+)", // scan number only: Bruker/Agilent YEP, Bruker BAF, Shimadzu Biotech QTOF
-        r"frame=([0-9]+)", // Bruker TSF; diaTracer pseudo-MS2 spectra
+        r"frame=([0-9]+)", // Bruker TSF; diaTracer before 3.1.6 (later versions write scan=N)
         r"([0-9]+)",
         r"spectrum=([0-9]+)",
         r"scanId=([0-9]+)", // Agilent MassHunter

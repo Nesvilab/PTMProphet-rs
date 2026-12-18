@@ -21,7 +21,8 @@
 //! file holds that native ID, the PSM gets that spectrum, which is exact for every ID format and in
 //! files that drop or reorder spectra, such as MSFragger's `_calibrated.mzML`. Otherwise `start_scan`
 //! is matched against the scan number MSFragger derives from each native ID ([`scan_number`]), which
-//! covers diaTracer's `frame=N` and other files that keep the searched spectra in place.
+//! covers diaTracer's `scan=N` (`frame=N` before diaTracer 3.1.6) and other files that keep the
+//! searched spectra in place.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -361,8 +362,9 @@ mod tests {
 
     #[test]
     fn frame_ids_resolve_to_their_scan_numbers() {
-        // diaTracer and MSFragger's calibrated mzML name spectra `frame=N`; MSFragger's pepXML
-        // start_scan is N. A gap in the frame numbers shows N is parsed, not taken from the position.
+        // diaTracer before 3.1.6 names spectra `frame=N`, and so does the calibrated mzML MSFragger
+        // writes from such a file with batmass-io before 1.40.0; MSFragger's pepXML start_scan is N.
+        // A gap in the frame numbers shows N is parsed, not taken from the position.
         let path = std::env::temp_dir()
             .join(format!("ptmprophet-rs-frame-ids-{}.mzML", std::process::id()));
         write_indexed_mzml(&path, &["frame=1", "frame=3", "frame=4"]);
@@ -428,6 +430,7 @@ mod tests {
             return;
         }
         let reader = MzmlReader::open(path).expect("open diaTracer mzML");
+        // written by diaTracer before 3.1.6, with frame=N ids
         assert_eq!(reader.len(), 114_998, "one scan number per frame=N spectrum");
         // MSFragger's pepXML for this file has start_scan="10090" spectrumNativeID="frame=10090".
         let s = reader.spectrum_for_scan(10090).expect("scan 10090");
